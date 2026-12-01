@@ -33,8 +33,8 @@ type MarketCfg struct {
 	TakerFee     string
 	MinPrice     string // "" = unbounded
 	MaxPrice     string
-	MinAmount    string
-	MaxAmount    string
+	MinAmount    string // base-Coin quantity bounds (ADR-0015): they govern
+	MaxAmount    string // limit/market-sell amounts, never a market-buy budget
 	MinTurnover  string
 	MarketOrders bool
 	Enabled      bool

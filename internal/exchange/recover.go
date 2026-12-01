@@ -69,47 +69,14 @@ func loadOpenOrders(ctx context.Context, pool *pgxpool.Pool, cfg MarketCfg) ([]e
 
 	var out []engine.RestoredOrder
 	for rows.Next() {
-		var r engine.RestoredOrder
-		var side, kind, price, amount, filled, turnover string
+		var id, memberID, side, kind, price, amount, filled, turnover string
 		var seq int64
-		if err := rows.Scan(&r.ID, &r.MemberID, &side, &kind, &price, &amount, &filled, &turnover, &seq); err != nil {
+		if err := rows.Scan(&id, &memberID, &side, &kind, &price, &amount, &filled, &turnover, &seq); err != nil {
 			return nil, 0, err
 		}
-		r.Side, r.Kind = sideOf(side), kindOf(kind)
-		r.Seq = uint64(seq)
-		switch {
-		case r.Kind == engine.Limit:
-			raw, ok := engine.ParseRaw(price, cfg.QuoteScale)
-			if !ok || raw <= 0 {
-				return nil, 0, fmt.Errorf("order %s: bad persisted price %q", r.ID, price)
-			}
-			r.PriceTicks = raw / cfg.TickRaw
-			rawAmt, ok := engine.ParseRaw(amount, cfg.BaseScale)
-			if !ok {
-				return nil, 0, fmt.Errorf("order %s: bad persisted amount %q", r.ID, amount)
-			}
-			r.AmountLots = rawAmt / cfg.LotRaw
-		case r.Kind == engine.Market && r.Side == engine.Buy:
-			raw, ok := engine.ParseRaw(amount, cfg.QuoteScale)
-			if !ok {
-				return nil, 0, fmt.Errorf("order %s: bad persisted budget %q", r.ID, amount)
-			}
-			r.BudgetRaw = raw
-		default: // market sell
-			raw, ok := engine.ParseRaw(amount, cfg.BaseScale)
-			if !ok {
-				return nil, 0, fmt.Errorf("order %s: bad persisted amount %q", r.ID, amount)
-			}
-			r.AmountLots = raw / cfg.LotRaw
-		}
-		if raw, ok := engine.ParseRaw(filled, cfg.BaseScale); ok {
-			r.TradedLots = raw / cfg.LotRaw
-		}
-		if raw, ok := engine.ParseRaw(turnover, cfg.QuoteScale); ok {
-			r.TurnoverRaw = raw
-		}
-		if r.AmountLots <= 0 && r.BudgetRaw <= 0 {
-			return nil, 0, fmt.Errorf("order %s: no quantity to restore", r.ID)
+		r, err := restoredOrder(cfg, id, memberID, side, kind, price, amount, filled, turnover, seq)
+		if err != nil {
+			return nil, 0, err
 		}
 		out = append(out, r)
 	}
@@ -125,4 +92,78 @@ func loadOpenOrders(ctx context.Context, pool *pgxpool.Pool, cfg MarketCfg) ([]e
 		last = lastFillSeq
 	}
 	return out, uint64(last), nil
+}
+
+// restoredOrder converts one persisted open-Order row into the engine's
+// restored form under the Market's CURRENT quantization (cfg): decimal
+// strings become tick/lot counts by exact division. A persisted value
+// that is not a whole multiple of the current tick/lot size means the
+// quantization changed under a resting Order (audit #108) — the
+// conversion refuses it with an error rather than truncating, the
+// silent precision loss ADR-0005 rejected.
+func restoredOrder(cfg MarketCfg, id, memberID, side, kind, price, amount, filled, turnover string, seq int64) (engine.RestoredOrder, error) {
+	r := engine.RestoredOrder{ID: id, MemberID: memberID, Seq: uint64(seq)}
+	r.Side, r.Kind = sideOf(side), kindOf(kind)
+	switch {
+	case r.Kind == engine.Limit:
+		raw, ok := engine.ParseRaw(price, cfg.QuoteScale)
+		if !ok || raw <= 0 {
+			return r, fmt.Errorf("order %s: bad persisted price %q", r.ID, price)
+		}
+		ticks, err := exactQuotient(raw, cfg.TickRaw, r.ID, "price", price, "tick size", cfg.TickSize)
+		if err != nil {
+			return r, err
+		}
+		r.PriceTicks = ticks
+		rawAmt, ok := engine.ParseRaw(amount, cfg.BaseScale)
+		if !ok {
+			return r, fmt.Errorf("order %s: bad persisted amount %q", r.ID, amount)
+		}
+		lots, err := exactQuotient(rawAmt, cfg.LotRaw, r.ID, "amount", amount, "lot size", cfg.LotSize)
+		if err != nil {
+			return r, err
+		}
+		r.AmountLots = lots
+	case r.Kind == engine.Market && r.Side == engine.Buy:
+		raw, ok := engine.ParseRaw(amount, cfg.QuoteScale)
+		if !ok {
+			return r, fmt.Errorf("order %s: bad persisted budget %q", r.ID, amount)
+		}
+		r.BudgetRaw = raw
+	default: // market sell
+		raw, ok := engine.ParseRaw(amount, cfg.BaseScale)
+		if !ok {
+			return r, fmt.Errorf("order %s: bad persisted amount %q", r.ID, amount)
+		}
+		lots, err := exactQuotient(raw, cfg.LotRaw, r.ID, "amount", amount, "lot size", cfg.LotSize)
+		if err != nil {
+			return r, err
+		}
+		r.AmountLots = lots
+	}
+	if raw, ok := engine.ParseRaw(filled, cfg.BaseScale); ok {
+		lots, err := exactQuotient(raw, cfg.LotRaw, r.ID, "filled amount", filled, "lot size", cfg.LotSize)
+		if err != nil {
+			return r, err
+		}
+		r.TradedLots = lots
+	}
+	if raw, ok := engine.ParseRaw(turnover, cfg.QuoteScale); ok {
+		r.TurnoverRaw = raw
+	}
+	if r.AmountLots <= 0 && r.BudgetRaw <= 0 {
+		return r, fmt.Errorf("order %s: no quantity to restore", r.ID)
+	}
+	return r, nil
+}
+
+// exactQuotient divides a persisted raw value by a quantization quantum
+// (tick or lot), refusing a remainder: recovery must never silently
+// truncate a member's price or amount to the new grid (ADR-0005).
+func exactQuotient(raw, quantum int64, orderID, field, value, quantumName, quantumValue string) (int64, error) {
+	if raw%quantum != 0 {
+		return 0, fmt.Errorf("order %s: persisted %s %q is not a whole multiple of the %s %s — recovery refuses to truncate it (ADR-0005); the market quantization changed under a resting order (audit #108)",
+			orderID, field, value, quantumName, quantumValue)
+	}
+	return raw / quantum, nil
 }

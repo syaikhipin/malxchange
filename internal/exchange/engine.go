@@ -186,10 +186,19 @@ func takeCommands(cmds []pollCommand, market string) []pollCommand {
 }
 
 // validatePlace enforces the unified submission rules (ADR-0009): collars
-// on the limit price, min/max amount everywhere, min_turnover where
-// turnover is known at submission (limit at limit price, market-buy on
-// budget), the market-order toggle, and the per-Member open-order cap.
-// Engine quantization rules (tick/lot/scale) are enforced inside the book.
+// on the limit price, min/max amount, min_turnover where turnover is
+// known at submission (limit at limit price, market-buy on budget), the
+// market-order toggle, and the per-Member open-order cap. Engine
+// quantization rules (tick/lot/scale) are enforced inside the book.
+//
+// Amount-bound denomination (ADR-0015, audit #109): MinAmount/MaxAmount
+// are base-Coin quantity bounds. They apply to the orders whose amount
+// IS a base quantity — limit orders and market sells. A market buy's
+// amount is a quote-Coin budget, not a base quantity, so the base
+// bounds must never be compared against it (a 100 USDT budget is not
+// "above" a 50 BTC max_amount); the budget is bounded in quote terms
+// by MinTurnover below. The api layer mirrors this: it validates the
+// budget against the quote scale only.
 func (e *Engine) validatePlace(ctx context.Context, tx pgx.Tx, cfg MarketCfg, in engine.PlaceIn) string {
 	// place info rides on the wire command; rebuild the wire view from
 	// the engine input for the rule checks.
@@ -197,11 +206,14 @@ func (e *Engine) validatePlace(ctx context.Context, tx pgx.Tx, cfg MarketCfg, in
 	if c.Kind == "market" && !cfg.MarketOrders {
 		return "market orders are disabled on this market"
 	}
-	if cfg.MinAmount != "" && less(c.Amount, cfg.MinAmount) {
-		return fmt.Sprintf("amount %s is below the minimum %s", c.Amount, cfg.MinAmount)
-	}
-	if cfg.MaxAmount != "" && less(cfg.MaxAmount, c.Amount) {
-		return fmt.Sprintf("amount %s is above the maximum %s", c.Amount, cfg.MaxAmount)
+	marketBuy := c.Kind == "market" && c.Side == "buy"
+	if !marketBuy {
+		if cfg.MinAmount != "" && less(c.Amount, cfg.MinAmount) {
+			return fmt.Sprintf("amount %s is below the minimum %s", c.Amount, cfg.MinAmount)
+		}
+		if cfg.MaxAmount != "" && less(cfg.MaxAmount, c.Amount) {
+			return fmt.Sprintf("amount %s is above the maximum %s", c.Amount, cfg.MaxAmount)
+		}
 	}
 	if c.Kind == "limit" {
 		if cfg.MinPrice != "" && less(c.Price, cfg.MinPrice) {
@@ -229,16 +241,14 @@ func (e *Engine) validatePlace(ctx context.Context, tx pgx.Tx, cfg MarketCfg, in
 }
 
 // placeToWire reconstructs the wire command from engine input for the
-// rule checks (amount/budget semantics differ per kind and side).
+// rule checks. The amount rides verbatim in every case; what differs is
+// its denomination (ADR-0015): a base quantity for limit orders and
+// market sells, the quote budget for a market buy.
 func placeToWire(cfg MarketCfg, in engine.PlaceIn) *events.OrderCommand {
 	c := &events.OrderCommand{OrderID: in.ID, Member: in.Member, Market: cfg.Market, Side: in.Side.String(), Kind: in.Kind.String()}
-	switch {
-	case in.Kind == engine.Limit:
-		c.Price, c.Amount = in.Price, in.Amount
-	case in.Kind == engine.Market && in.Side == engine.Sell:
-		c.Amount = in.Amount
-	default: // market buy: Amount is the quote budget
-		c.Amount = in.Amount
+	c.Amount = in.Amount
+	if in.Kind == engine.Limit {
+		c.Price = in.Price
 	}
 	return c
 }

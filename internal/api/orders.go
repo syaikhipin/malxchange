@@ -193,9 +193,12 @@ func (a *orderAPI) handlePlace(w http.ResponseWriter, r *http.Request, s auth.Se
 // positive, within the quote scale, a whole multiple of the tick size;
 // amount positive, within the base scale, a whole multiple of the lot
 // size — except a market buy, whose amount is the quote budget and only
-// needs the quote scale. The strings members sent ride the command
-// verbatim (trailing zeros and all), so validation parses but never
-// rewrites them.
+// needs the quote scale. The amount bounds follow the same denomination
+// (ADR-0015, audit #109): MinAmount/MaxAmount are base-Coin bounds the
+// engine applies to base-quantity amounts only, never to a budget, so
+// this layer likewise checks the budget in quote terms alone. The
+// strings members sent ride the command verbatim (trailing zeros and
+// all), so validation parses but never rewrites them.
 func validatePlaceAmounts(w http.ResponseWriter, req placeOrderRequest, mkt marketSummary) (price, amount decimal.Decimal, ok bool) {
 	if req.Kind == "limit" {
 		if req.Price == "" {

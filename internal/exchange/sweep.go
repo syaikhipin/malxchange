@@ -67,8 +67,11 @@ func SweepTTL(ctx context.Context, e *Engine, cl *kgo.Client) error {
 // halt/resume follows `enabled`; fees, collars, and minimums take effect
 // at fill/validation time straight from the cfg map; tick/lot/scale
 // changes are REFUSED while orders rest (the freeze guard — admin edits
-// land with #25, this is the engine-side backstop). New markets get a
-// fresh book. Every accepted change is published as market.updated
+// land with #25, this is the engine-side backstop). A refused
+// quantization change is also reverted in the markets row, so the table
+// reconciles back to the spec the engine is actually running instead
+// of diverging until a restart (audit #108). New markets get a fresh
+// book. Every accepted change is published as market.updated
 // (ticket #29); a failed publish leaves memory untouched and the next
 // tick retries.
 func WatchConfig(ctx context.Context, e *Engine, every time.Duration) error {
@@ -112,6 +115,7 @@ func (e *Engine) applyConfig(ctx context.Context, cfgs map[string]MarketCfg) err
 	slices.Sort(markets)
 
 	var accepted []MarketCfg
+	var refused []MarketCfg
 	for _, market := range markets {
 		cfg := cfgs[market]
 		old, known := e.cfgs[market]
@@ -123,11 +127,15 @@ func (e *Engine) applyConfig(ctx context.Context, cfgs map[string]MarketCfg) err
 			e.Log.Error("market config edit REFUSED: quantization change with resting orders",
 				"market", market, "open", e.openCountLocked(market),
 				"old", old.quant(), "new", cfg.quant())
+			refused = append(refused, cfg)
 			continue // keep the old, working spec; publish nothing
 		}
 		if old.changed(cfg) {
 			accepted = append(accepted, cfg)
 		}
+	}
+	if len(refused) > 0 {
+		e.revertRefusedQuantization(ctx, refused)
 	}
 	if len(accepted) == 0 {
 		return nil
@@ -175,6 +183,43 @@ func (e *Engine) applyConfig(ctx context.Context, cfgs map[string]MarketCfg) err
 func (e *Engine) openCountLocked(market string) int {
 	st := e.books[market].State()
 	return len(st.OpenLimit) + len(st.OpenMkt)
+}
+
+// revertRefusedQuantization reconciles the markets table with the spec
+// the engine kept after a freeze-guard refusal (audit #108): the row's
+// quantization fields are written back to the live values, so the table
+// stops carrying a spec no engine run would apply — left in place, the
+// next restart would recover resting Orders onto that grid, and any
+// Order not whole on it now aborts recovery (see restoredOrder). The
+// write is optimistic on the refused values: if the row moved again
+// since the refusal (a newer edit), it is left alone and the next watch
+// tick re-diffs. Only the quantization fields are reverted — any other
+// field the same edit carried still differs afterwards and is accepted
+// (and published) by a later tick. A failed revert is logged, never
+// fatal: the in-memory refusal stands either way, and the next tick
+// retries the reconciliation.
+func (e *Engine) revertRefusedQuantization(ctx context.Context, refused []MarketCfg) {
+	for _, cfg := range refused {
+		live := e.cfgs[cfg.Market]
+		tag, err := e.Pool.Exec(ctx, `
+			UPDATE markets
+			SET tick_size = $2, lot_size = $3, base_scale = $4, quote_scale = $5,
+			    updated_at = now()
+			WHERE symbol = $1
+			  AND tick_size = $6 AND lot_size = $7 AND base_scale = $8 AND quote_scale = $9`,
+			cfg.Market, live.TickSize, live.LotSize, live.BaseScale, live.QuoteScale,
+			cfg.TickSize, cfg.LotSize, cfg.BaseScale, cfg.QuoteScale)
+		switch {
+		case err != nil:
+			e.Log.Error("market config refusal revert failed", "market", cfg.Market, "err", err)
+		case tag.RowsAffected() == 0:
+			e.Log.Warn("market config refusal revert skipped: row changed since refusal",
+				"market", cfg.Market)
+		default:
+			e.Log.Error("market config edit reverted in table: refused quantization restored to the live spec",
+				"market", cfg.Market, "live", live.quant(), "refused", cfg.quant())
+		}
+	}
 }
 
 // StatusSnapshot is the internal engine status view (ADR-0010: replaces
