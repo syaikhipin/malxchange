@@ -11,8 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/syaikhipin/malxchange/internal/events"
 )
 
 // RPC is the market service's internal surface: the market-data seams the
@@ -368,22 +366,13 @@ func (r *RPC) ticker(w http.ResponseWriter, req *http.Request) {
 
 // tickers serves the all-markets map keyed by Market — every known Market
 // (trade history or last-known Depth), each value identical to the
-// single-Market endpoint. Keyed reads, never positional.
+// single-Market endpoint. Keyed reads, never positional. One aggregate
+// query answers the whole map (issue #101).
 func (r *RPC) tickers(w http.ResponseWriter, req *http.Request) {
-	markets, err := knownMarkets(req.Context(), r.DB)
+	out, err := ComputeTickers(req.Context(), r.DB, time.Now().UTC())
 	if err != nil {
 		writeErr(w, err)
 		return
-	}
-	now := time.Now().UTC()
-	out := make(map[string]events.Ticker, len(markets))
-	for _, m := range markets {
-		t, err := ComputeTicker(req.Context(), r.DB, m, now)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		out[m] = t
 	}
 	writeJSON(w, out)
 }

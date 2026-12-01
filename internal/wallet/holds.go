@@ -59,15 +59,17 @@ func Freeze(ctx context.Context, db *pgxpool.Pool, orderID, member, market, side
 }
 
 // settleHold consumes consumed from the hold and the frozen balance
-// (inside the caller's fill transaction).
+// (inside the caller's fill transaction). One UPDATE ... RETURNING: the
+// returned row carries the post-settle totals the invariant guard checks
+// (issue #76 — this was an UPDATE plus a guard SELECT per fill side).
 func settleHold(ctx context.Context, tx pgx.Tx, orderID string, consumed decimal.Decimal) error {
-	tag, err := tx.Exec(ctx, `
+	var amount, settled string
+	err := tx.QueryRow(ctx, `
 		UPDATE order_holds SET settled = settled + $2
-		WHERE order_id = $1 AND status = 'open'`, orderID, consumed.String())
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
+		WHERE order_id = $1 AND status = 'open'
+		RETURNING amount::text, settled::text`, orderID, consumed.String()).
+		Scan(&amount, &settled)
+	if errors.Is(err, pgx.ErrNoRows) {
 		// No open hold: a fill for an order the wallet never froze (or
 		// whose hold already released). Settling anyway would credit the
 		// proceeds while the frozen debit posts against whatever other
@@ -77,12 +79,10 @@ func settleHold(ctx context.Context, tx pgx.Tx, orderID string, consumed decimal
 		// the consumer, never silently settled.
 		return fmt.Errorf("%w: order %s (fill against an unheld order)", ErrHoldNotFound, orderID)
 	}
-	// Guard the invariant: settled can never exceed the frozen amount.
-	var amount, settled string
-	if err := tx.QueryRow(ctx, `SELECT amount, settled FROM order_holds WHERE order_id = $1`, orderID).
-		Scan(&amount, &settled); err != nil {
+	if err != nil {
 		return err
 	}
+	// Guard the invariant: settled can never exceed the frozen amount.
 	if money.MustParse(settled).GreaterThan(money.MustParse(amount)) {
 		return fmt.Errorf("order %s: settlement %s exceeds hold %s — engine/wallet drift", orderID, settled, amount)
 	}

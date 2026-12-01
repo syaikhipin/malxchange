@@ -70,10 +70,7 @@ func Post(ctx context.Context, tx pgx.Tx, e Entry) error {
 	}
 	// A freeze/release moves value between avail and frozen, so the net
 	// (avail+frozen) is zero by design; the movement is the gross amount.
-	amount := e.AvailDelta.Abs()
-	if fa := e.FrozenDelta.Abs(); fa.GreaterThan(amount) {
-		amount = fa
-	}
+	amount := postAmount(e)
 	if amount.IsZero() {
 		return fmt.Errorf("journal entry %s moves nothing", e.IdemKey)
 	}
@@ -105,6 +102,18 @@ func Post(ctx context.Context, tx pgx.Tx, e Entry) error {
 		return classifyPost(err)
 	}
 	return nil
+}
+
+// postAmount is the Journal row's gross movement for an entry: the
+// larger of the available/frozen legs (a freeze/release moves value
+// between the two, so the legs mirror; a plain credit/debit has one
+// leg). Zero means the entry moves nothing and Post refuses it.
+func postAmount(e Entry) decimal.Decimal {
+	amount := e.AvailDelta.Abs()
+	if fa := e.FrozenDelta.Abs(); fa.GreaterThan(amount) {
+		amount = fa
+	}
+	return amount
 }
 
 func classifyPost(err error) error {

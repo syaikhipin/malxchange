@@ -3,87 +3,116 @@ package exchange
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/shopspring/decimal"
 
 	"github.com/syaikhipin/malxchange/internal/engine"
 	"github.com/syaikhipin/malxchange/internal/events"
+	"github.com/syaikhipin/malxchange/internal/money"
 	"github.com/syaikhipin/malxchange/internal/outbox"
 )
 
 // applyEvents persists one market's engine events inside the caller's
-// batch transaction: order rows upsert, fill rows, and the outbox events
+// batch transaction: order rows, fill rows, and the outbox events
 // (trade.fill, order.completed, cancel.rejected, market.plate). All of it
 // commits or none of it does — Postgres is the fold state (ADR-0010).
+//
+// The writes are collected while the events are walked and flushed as a
+// handful of multi-row queries (issue #77): one orders INSERT, one fills
+// INSERT, one accrual UPDATE with per-order deltas aggregated in Go, one
+// status-flip UPDATE, one outbox INSERT — independent of how many events
+// the batch carried. Flush order matters: inserts land first, accruals
+// run while every order is still 'open' (its flip is in this same flush),
+// flips last among the row writes.
 func applyEvents(ctx context.Context, tx pgx.Tx, cfg MarketCfg, evs []engine.Event, ob *outbox.Outbox) error {
-	spec := cfg.Spec()
+	b := &eventBatch{cfg: cfg, accruals: map[string]*accrual{}}
 	for _, ev := range evs {
 		if ev.Placed != nil {
-			if err := insertOrder(ctx, tx, cfg, ev.Placed); err != nil {
-				return err
-			}
+			b.addOrder(ev.Placed)
 		}
 		if ev.Canceled != nil {
-			if err := setOrderStatus(ctx, tx, cfg.Market, ev.Canceled.ID, "canceled"); err != nil {
+			b.addFlip(ev.Canceled.ID, "canceled")
+			msg, err := completedMessage(cfg, ev.Canceled, "canceled")
+			if err != nil {
 				return err
 			}
-			if err := enqueueCompleted(ctx, tx, ob, cfg, ev.Canceled, "canceled"); err != nil {
-				return err
-			}
+			b.msgs = append(b.msgs, msg)
 		}
 		for _, f := range ev.Fills {
 			fees := feesForFill(cfg, f)
-			if err := insertFill(ctx, tx, cfg, f, fees); err != nil {
+			b.addFill(f, fees)
+			b.accrue(f)
+			msg, err := fillMessage(cfg, f, fees)
+			if err != nil {
 				return err
 			}
-			// Progress accrues on BOTH rows immediately — an open order's
-			// filled_amount must never go stale (recovery reloads it).
-			if err := accrueFill(ctx, tx, cfg.Market, f, spec); err != nil {
-				return err
-			}
-			if err := enqueueFill(ctx, tx, ob, cfg, f, fees); err != nil {
-				return err
-			}
+			b.msgs = append(b.msgs, msg)
 		}
 		for _, done := range ev.Completed {
-			if err := setOrderStatus(ctx, tx, cfg.Market, done.ID, "filled"); err != nil {
+			b.addFlip(done.ID, "filled")
+			msg, err := completedMessage(cfg, done, "filled")
+			if err != nil {
 				return err
 			}
-			if err := enqueueCompleted(ctx, tx, ob, cfg, done, "filled"); err != nil {
-				return err
-			}
+			b.msgs = append(b.msgs, msg)
 		}
 		if ev.PlateBuy != nil || ev.PlateSell != nil {
-			if err := enqueuePlate(ctx, tx, ob, cfg, ev.PlateBuy, ev.PlateSell); err != nil {
+			msg, err := plateMessage(cfg, ev.PlateBuy, ev.PlateSell)
+			if err != nil {
 				return err
 			}
+			b.msgs = append(b.msgs, msg)
 		}
 	}
-	return nil
+	return b.flush(ctx, tx, ob)
 }
 
-// accrueFill adds one fill's amount/turnover to both order rows. The buy
-// side's turnover includes burned dust (BuyTurnoverRaw).
-func accrueFill(ctx context.Context, tx pgx.Tx, market string, f engine.Fill, spec engine.MarketSpec) error {
-	amt := spec.AmountString(f.AmountLots)
-	_, err := tx.Exec(ctx, `
-		UPDATE orders SET filled_amount = filled_amount + $3::numeric, turnover = turnover + $4::numeric
-		WHERE market=$1 AND id=$2 AND status='open'`,
-		market, f.BuyOrderID, amt, spec.MoneyString(f.BuyTurnoverRaw))
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(ctx, `
-		UPDATE orders SET filled_amount = filled_amount + $3::numeric, turnover = turnover + $4::numeric
-		WHERE market=$1 AND id=$2 AND status='open'`,
-		market, f.SellOrderID, amt, spec.MoneyString(f.TurnoverRaw))
-	return err
+// accrual is one order's aggregated fill progress within a batch: the
+// filled amount (base) and turnover (quote) summed over every fill that
+// touched the order, on whichever side it sat.
+type accrual struct {
+	amount   decimal.Decimal
+	turnover decimal.Decimal
 }
 
-func insertOrder(ctx context.Context, tx pgx.Tx, cfg MarketCfg, o *engine.PlacedOrder) error {
-	spec := cfg.Spec()
+// statusFlip is one order's terminal transition within a batch.
+type statusFlip struct {
+	id, status string
+}
+
+// eventBatch accumulates one market's writes for applyEvents' flush.
+type eventBatch struct {
+	cfg      MarketCfg
+	orders   []orderRow
+	fills    []fillRow
+	accruals map[string]*accrual
+	accOrder []string // accrual keys in first-seen order (stable flush)
+	flips    []statusFlip
+	msgs     []outbox.Message
+}
+
+type orderRow struct {
+	id, member, side, kind string
+	price                  *string
+	amount, filled         string
+	turnover               string
+	seq                    int64
+}
+
+type fillRow struct {
+	seq                                  int64
+	buyID, sellID, buyMember, sellMember string
+	takerSide                            string
+	price, amount, turnover, buyTurnover string
+	buyFee, sellFee                      string
+}
+
+func (b *eventBatch) addOrder(o *engine.PlacedOrder) {
+	spec := b.cfg.Spec()
 	var price *string
 	if o.Kind == engine.Limit {
 		s := spec.PriceString(o.PriceTicks)
@@ -94,47 +123,213 @@ func insertOrder(ctx context.Context, tx pgx.Tx, cfg MarketCfg, o *engine.Placed
 	if o.Kind == engine.Market && o.Side == engine.Buy {
 		amt = spec.MoneyString(o.BudgetRaw)
 	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO orders (id, market, member_id, side, kind, price, amount, filled_amount, turnover, status, seq)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'open',$10)
-		ON CONFLICT (id) DO NOTHING`,
-		o.ID, cfg.Market, o.MemberID, o.Side.String(), o.Kind.String(), price, amt,
-		spec.AmountString(o.TradedLots), spec.MoneyString(o.TurnoverRaw), int64(o.Seq))
+	b.orders = append(b.orders, orderRow{
+		id: o.ID, member: o.MemberID, side: o.Side.String(), kind: o.Kind.String(),
+		price: price, amount: amt,
+		filled: spec.AmountString(o.TradedLots), turnover: spec.MoneyString(o.TurnoverRaw),
+		seq: int64(o.Seq),
+	})
+}
+
+func (b *eventBatch) addFill(f engine.Fill, fees fillFees) {
+	spec := b.cfg.Spec()
+	b.fills = append(b.fills, fillRow{
+		seq: int64(f.Seq), buyID: f.BuyOrderID, sellID: f.SellOrderID,
+		buyMember: f.BuyMemberID, sellMember: f.SellMemberID,
+		takerSide:   f.TakerSide.String(),
+		price:       spec.PriceString(f.PriceTicks),
+		amount:      spec.AmountString(f.AmountLots),
+		turnover:    spec.MoneyString(f.TurnoverRaw),
+		buyTurnover: spec.MoneyString(f.BuyTurnoverRaw),
+		buyFee:      spec.BaseMoneyString(fees.BuyFeeRaw),
+		sellFee:     spec.MoneyString(fees.SellFeeRaw),
+	})
+}
+
+// accrue aggregates one fill's progress onto both order rows. The buy
+// side's turnover includes burned dust (BuyTurnoverRaw). Aggregation in
+// Go is what makes a self-trade (same order on both sides — impossible
+// here, but the same resting order in many fills is routine) land as one
+// delta per order.
+func (b *eventBatch) accrue(f engine.Fill) {
+	spec := b.cfg.Spec()
+	amt := money.MustParse(spec.AmountString(f.AmountLots))
+	add := func(id string, turnoverRaw int64) {
+		a := b.accruals[id]
+		if a == nil {
+			a = &accrual{}
+			b.accruals[id] = a
+			b.accOrder = append(b.accOrder, id)
+		}
+		a.amount = a.amount.Add(amt)
+		a.turnover = a.turnover.Add(money.MustParse(spec.MoneyString(turnoverRaw)))
+	}
+	add(f.BuyOrderID, f.BuyTurnoverRaw)
+	add(f.SellOrderID, f.TurnoverRaw)
+}
+
+func (b *eventBatch) addFlip(id, status string) {
+	b.flips = append(b.flips, statusFlip{id: id, status: status})
+}
+
+// flush executes the collected writes: inserts → accruals → flips →
+// outbox, one query each.
+func (b *eventBatch) flush(ctx context.Context, tx pgx.Tx, ob *outbox.Outbox) error {
+	if err := b.flushOrders(ctx, tx); err != nil {
+		return err
+	}
+	if err := b.flushFills(ctx, tx); err != nil {
+		return err
+	}
+	if err := b.flushAccruals(ctx, tx); err != nil {
+		return err
+	}
+	if err := b.flushFlips(ctx, tx); err != nil {
+		return err
+	}
+	return ob.EnqueueBatch(ctx, tx, b.msgs)
+}
+
+func (b *eventBatch) flushOrders(ctx context.Context, tx pgx.Tx) error {
+	if len(b.orders) == 0 {
+		return nil
+	}
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO orders (id, market, member_id, side, kind, price, amount, filled_amount, turnover, status, seq) VALUES `)
+	args := make([]any, 0, len(b.orders)*10)
+	for i, o := range b.orders {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		n := len(args)
+		fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,'open',$%d)",
+			n+1, n+2, n+3, n+4, n+5, n+6, n+7, n+8, n+9, n+10)
+		args = append(args, o.id, b.cfg.Market, o.member, o.side, o.kind,
+			o.price, o.amount, o.filled, o.turnover, o.seq)
+	}
+	sb.WriteString(` ON CONFLICT (id) DO NOTHING`)
+	_, err := tx.Exec(ctx, sb.String(), args...)
 	return err
 }
 
-// setOrderStatus flips an open order to its terminal state. Progress was
-// already accrued by the fills; hitting a non-open row means the command
-// stream replayed (dedupe should have prevented it).
-func setOrderStatus(ctx context.Context, tx pgx.Tx, market, id, status string) error {
-	tag, err := tx.Exec(ctx, `
-		UPDATE orders SET status=$3, canceled_at=CASE WHEN $3='canceled' THEN now() ELSE canceled_at END
-		WHERE id=$1 AND market=$2 AND status='open'`,
-		id, market, status)
+func (b *eventBatch) flushFills(ctx context.Context, tx pgx.Tx) error {
+	if len(b.fills) == 0 {
+		return nil
+	}
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO fills (market, seq, buy_order_id, sell_order_id, buy_member_id, sell_member_id, taker_side, price, amount, turnover, buy_turnover, buy_fee, sell_fee) VALUES `)
+	args := make([]any, 0, len(b.fills)*13)
+	for i, f := range b.fills {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		n := len(args)
+		fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+			n+1, n+2, n+3, n+4, n+5, n+6, n+7, n+8, n+9, n+10, n+11, n+12, n+13)
+		args = append(args, b.cfg.Market, f.seq, f.buyID, f.sellID, f.buyMember, f.sellMember,
+			f.takerSide, f.price, f.amount, f.turnover, f.buyTurnover, f.buyFee, f.sellFee)
+	}
+	sb.WriteString(` ON CONFLICT (market, seq) DO NOTHING`)
+	_, err := tx.Exec(ctx, sb.String(), args...)
+	return err
+}
+
+func (b *eventBatch) flushAccruals(ctx context.Context, tx pgx.Tx) error {
+	if len(b.accOrder) == 0 {
+		return nil
+	}
+	var sb strings.Builder
+	sb.WriteString(`UPDATE orders o SET filled_amount = o.filled_amount + d.amt,
+		turnover = o.turnover + d.turnover
+		FROM (VALUES `)
+	args := make([]any, 0, len(b.accOrder)*3+1)
+	for i, id := range b.accOrder {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		n := len(args)
+		fmt.Fprintf(&sb, "($%d,$%d::numeric,$%d::numeric)", n+1, n+2, n+3)
+		a := b.accruals[id]
+		args = append(args, id, a.amount.String(), a.turnover.String())
+	}
+	args = append(args, b.cfg.Market)
+	fmt.Fprintf(&sb, `) AS d(id, amt, turnover)
+		WHERE o.market = $%d AND o.id = d.id AND o.status = 'open'`, len(args))
+	_, err := tx.Exec(ctx, sb.String(), args...)
+	return err
+}
+
+// flushFlips flips every collected order to its terminal state in one
+// UPDATE. Progress was already accrued by the fills; a flip that matches
+// no open row means the command stream replayed (dedupe should have
+// prevented it) — the same diagnosis the per-row flip produced, found by
+// re-reading the mismatched rows before the batch aborts.
+func (b *eventBatch) flushFlips(ctx context.Context, tx pgx.Tx) error {
+	if len(b.flips) == 0 {
+		return nil
+	}
+	var sb strings.Builder
+	sb.WriteString(`UPDATE orders o SET status = d.status,
+		canceled_at = CASE WHEN d.status = 'canceled' THEN now() ELSE o.canceled_at END
+		FROM (VALUES `)
+	args := make([]any, 0, len(b.flips)*2+1)
+	for i, f := range b.flips {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		n := len(args)
+		fmt.Fprintf(&sb, "($%d,$%d)", n+1, n+2)
+		args = append(args, f.id, f.status)
+	}
+	args = append(args, b.cfg.Market)
+	fmt.Fprintf(&sb, `) AS d(id, status)
+		WHERE o.id = d.id AND o.market = $%d AND o.status = 'open'`, len(args))
+	tag, err := tx.Exec(ctx, sb.String(), args...)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("exchange: set %s %s: order not open (duplicate command?)", status, id)
+	if tag.RowsAffected() == int64(len(b.flips)) {
+		return nil
 	}
-	return nil
-}
-
-func insertFill(ctx context.Context, tx pgx.Tx, cfg MarketCfg, f engine.Fill, fees fillFees) error {
-	spec := cfg.Spec()
-	_, err := tx.Exec(ctx, `
-		INSERT INTO fills (market, seq, buy_order_id, sell_order_id, buy_member_id, sell_member_id,
-		                   taker_side, price, amount, turnover, buy_turnover, buy_fee, sell_fee)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-		ON CONFLICT (market, seq) DO NOTHING`,
-		cfg.Market, int64(f.Seq), f.BuyOrderID, f.SellOrderID, f.BuyMemberID, f.SellMemberID,
-		f.TakerSide.String(), spec.PriceString(f.PriceTicks), spec.AmountString(f.AmountLots),
-		spec.MoneyString(f.TurnoverRaw), spec.MoneyString(f.BuyTurnoverRaw),
-		spec.BaseMoneyString(fees.BuyFeeRaw), spec.MoneyString(fees.SellFeeRaw))
-	return err
+	// Name the first flip that did not land, with the legacy error shape.
+	ids := make([]string, len(b.flips))
+	for i, f := range b.flips {
+		ids[i] = f.id
+	}
+	rows, qerr := tx.Query(ctx, `
+		SELECT id, status FROM orders WHERE market = $1 AND id = ANY($2)`, b.cfg.Market, ids)
+	if qerr != nil {
+		return qerr
+	}
+	defer rows.Close()
+	statusByID := map[string]string{}
+	for rows.Next() {
+		var id, status string
+		if err := rows.Scan(&id, &status); err != nil {
+			return err
+		}
+		statusByID[id] = status
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, f := range b.flips {
+		if statusByID[f.id] != f.status {
+			return fmt.Errorf("exchange: set %s %s: order not open (duplicate command?)", f.status, f.id)
+		}
+	}
+	return fmt.Errorf("exchange: flip batch matched %d of %d orders", tag.RowsAffected(), len(b.flips))
 }
 
 func enqueueFill(ctx context.Context, tx pgx.Tx, ob *outbox.Outbox, cfg MarketCfg, f engine.Fill, fees fillFees) error {
+	msg, err := fillMessage(cfg, f, fees)
+	if err != nil {
+		return err
+	}
+	return ob.Enqueue(ctx, tx, msg.Topic, msg.Key, msg.Payload)
+}
+
+func fillMessage(cfg MarketCfg, f engine.Fill, fees fillFees) (outbox.Message, error) {
 	spec := cfg.Spec()
 	data := events.TradeFill{
 		Market: cfg.Market, Seq: f.Seq,
@@ -150,12 +345,20 @@ func enqueueFill(ctx context.Context, tx pgx.Tx, ob *outbox.Outbox, cfg MarketCf
 	}
 	_, body, err := events.New(uuid.NewString(), cfg.Market, events.TopicTradeFill, time.Now().UTC(), data)
 	if err != nil {
-		return err
+		return outbox.Message{}, err
 	}
-	return ob.Enqueue(ctx, tx, events.TopicTradeFill, cfg.Market, body)
+	return outbox.Message{Topic: events.TopicTradeFill, Key: cfg.Market, Payload: body}, nil
 }
 
 func enqueueCompleted(ctx context.Context, tx pgx.Tx, ob *outbox.Outbox, cfg MarketCfg, o *engine.PlacedOrder, status string) error {
+	msg, err := completedMessage(cfg, o, status)
+	if err != nil {
+		return err
+	}
+	return ob.Enqueue(ctx, tx, msg.Topic, msg.Key, msg.Payload)
+}
+
+func completedMessage(cfg MarketCfg, o *engine.PlacedOrder, status string) (outbox.Message, error) {
 	spec := cfg.Spec()
 	data := events.OrderCompleted{
 		Market: cfg.Market, OrderID: o.ID, MemberID: o.MemberID,
@@ -165,12 +368,20 @@ func enqueueCompleted(ctx context.Context, tx pgx.Tx, ob *outbox.Outbox, cfg Mar
 	}
 	_, body, err := events.New(uuid.NewString(), cfg.Market, events.TopicOrderCompleted, time.Now().UTC(), data)
 	if err != nil {
-		return err
+		return outbox.Message{}, err
 	}
-	return ob.Enqueue(ctx, tx, events.TopicOrderCompleted, cfg.Market, body)
+	return outbox.Message{Topic: events.TopicOrderCompleted, Key: cfg.Market, Payload: body}, nil
 }
 
 func enqueuePlate(ctx context.Context, tx pgx.Tx, ob *outbox.Outbox, cfg MarketCfg, bids, asks *engine.Plate) error {
+	msg, err := plateMessage(cfg, bids, asks)
+	if err != nil {
+		return err
+	}
+	return ob.Enqueue(ctx, tx, msg.Topic, msg.Key, msg.Payload)
+}
+
+func plateMessage(cfg MarketCfg, bids, asks *engine.Plate) (outbox.Message, error) {
 	spec := cfg.Spec()
 	data := events.Plate{Market: cfg.Market}
 	if bids != nil {
@@ -181,9 +392,9 @@ func enqueuePlate(ctx context.Context, tx pgx.Tx, ob *outbox.Outbox, cfg MarketC
 	}
 	_, body, err := events.New(uuid.NewString(), cfg.Market, events.TopicMarketPlate, time.Now().UTC(), data)
 	if err != nil {
-		return err
+		return outbox.Message{}, err
 	}
-	return ob.Enqueue(ctx, tx, events.TopicMarketPlate, cfg.Market, body)
+	return outbox.Message{Topic: events.TopicMarketPlate, Key: cfg.Market, Payload: body}, nil
 }
 
 func plateLevels(spec engine.MarketSpec, p engine.Plate) []events.PlateLevel {

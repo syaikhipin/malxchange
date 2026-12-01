@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
 
@@ -23,6 +24,14 @@ import (
 
 // ApplyFill settles one TradeFill inside tx. Idempotent: each Journal
 // entry carries its own key, so a partial replay is a no-op.
+//
+// Two paths with identical semantics (issue #76): the batched fast path
+// (one idem pre-check, one multi-row Journal insert, one open-at-zero
+// insert, one aggregated balance UPDATE, then the two hold settles — 6
+// statements) taken when no entry for this Fill exists yet and every
+// entry moves value; and the sequential path — the original per-entry
+// Post loop — taken on any replay or degenerate entry, where Post's
+// per-entry idempotency and validation are the contract.
 func ApplyFill(ctx context.Context, tx pgx.Tx, f events.TradeFill) error {
 	base, quote, err := marketCoins(f.Market)
 	if err != nil {
@@ -49,50 +58,196 @@ func ApplyFill(ctx context.Context, tx pgx.Tx, f events.TradeFill) error {
 		return fmt.Errorf("fill sell fee: %w", err)
 	}
 
-	// Buyer: held the quote Coin, receives base; fee in base (ADR-0009).
-	if err := settleSide(ctx, tx, f, "buy", f.BuyOrderID, f.BuyMemberID,
-		quote, base, buyTurnover, amount, buyFee); err != nil {
-		return err
+	fes := fillEntries(f, base, quote, amount, turnover, buyTurnover, buyFee, sellFee)
+
+	keys := make([]string, len(fes))
+	fast := true
+	for i, fe := range fes {
+		keys[i] = fe.entry.IdemKey
+		if postAmount(fe.entry).IsZero() {
+			fast = false // Post would refuse a zero-move entry; keep its exact error
+		}
 	}
-	// Seller: held the base Coin, receives quote; fee in quote.
-	return settleSide(ctx, tx, f, "sell", f.SellOrderID, f.SellMemberID,
-		base, quote, amount, turnover, sellFee)
+	if fast {
+		var present int
+		if err := tx.QueryRow(ctx,
+			`SELECT count(*) FROM journal WHERE idem_key = ANY($1)`, keys).Scan(&present); err != nil {
+			return err
+		}
+		if present == 0 {
+			return applyFillBatched(ctx, tx, fes)
+		}
+	}
+	return applyFillSequential(ctx, tx, fes)
 }
 
-func settleSide(ctx context.Context, tx pgx.Tx, f events.TradeFill, side, orderID, member,
-	holdCoin, creditCoin string, consumed, gross, fee decimal.Decimal) error {
-	prefix := fmt.Sprintf("fill:%s:%d:%s", f.Market, f.Seq, side)
+// fillEntry is one Journal entry of a Fill settlement, in legacy posting
+// order. A hold entry additionally carries the hold it consumes, settled
+// immediately after its Post in the sequential path and after the batch
+// balance update in the batched path.
+type fillEntry struct {
+	entry     Entry
+	holdOrder string // "" when this entry consumes no hold
+	consumed  decimal.Decimal
+}
 
-	// Consume the hold: frozen down by what this fill took.
-	if err := Post(ctx, tx, Entry{
-		Member: member, Coin: holdCoin, Kind: KindFillDebit,
-		FrozenDelta: consumed.Neg(),
-		Reason:      fmt.Sprintf("%s fill seq %d", f.Market, f.Seq),
-		IdemKey:     prefix + ":hold", RefID: orderID,
-	}); err != nil && !errors.Is(err, ErrAlreadyApplied) {
-		return err
+// fillEntries builds a Fill's entries: per side, the hold consumption
+// (frozen down by what the Fill took), the gross credit in the received
+// Coin, and the explicit fee entry (journal line) when the fee is
+// positive — buyer held quote and receives base (fee in base, ADR-0009),
+// seller held base and receives quote (fee in quote).
+func fillEntries(f events.TradeFill, base, quote string,
+	amount, turnover, buyTurnover, buyFee, sellFee decimal.Decimal) []fillEntry {
+	buy := sideEntries(f, "buy", f.BuyOrderID, f.BuyMemberID,
+		quote, base, buyTurnover, amount, buyFee)
+	sell := sideEntries(f, "sell", f.SellOrderID, f.SellMemberID,
+		base, quote, amount, turnover, sellFee)
+	return append(buy, sell...)
+}
+
+func sideEntries(f events.TradeFill, side, orderID, member,
+	holdCoin, creditCoin string, consumed, gross, fee decimal.Decimal) []fillEntry {
+	prefix := fmt.Sprintf("fill:%s:%d:%s", f.Market, f.Seq, side)
+	out := []fillEntry{
+		{
+			entry: Entry{
+				Member: member, Coin: holdCoin, Kind: KindFillDebit,
+				FrozenDelta: consumed.Neg(),
+				Reason:      fmt.Sprintf("%s fill seq %d", f.Market, f.Seq),
+				IdemKey:     prefix + ":hold", RefID: orderID,
+			},
+			holdOrder: orderID, consumed: consumed,
+		},
+		{
+			entry: Entry{
+				Member: member, Coin: creditCoin, Kind: KindFill,
+				AvailDelta: gross,
+				Reason:     fmt.Sprintf("%s fill seq %d gross", f.Market, f.Seq),
+				IdemKey:    prefix + ":credit", RefID: orderID,
+			},
+		},
 	}
-	if err := settleHold(ctx, tx, orderID, consumed); err != nil {
-		return err
-	}
-	// Gross credit in the received Coin.
-	if err := Post(ctx, tx, Entry{
-		Member: member, Coin: creditCoin, Kind: KindFill,
-		AvailDelta: gross,
-		Reason:     fmt.Sprintf("%s fill seq %d gross", f.Market, f.Seq),
-		IdemKey:    prefix + ":credit", RefID: orderID,
-	}); err != nil && !errors.Is(err, ErrAlreadyApplied) {
-		return err
-	}
-	// Explicit fee entry (journal line), same Coin as the credit.
 	if fee.IsPositive() {
-		if err := Post(ctx, tx, Entry{
+		out = append(out, fillEntry{entry: Entry{
 			Member: member, Coin: creditCoin, Kind: KindFee,
 			AvailDelta: fee.Neg(),
 			Reason:     fmt.Sprintf("%s fill seq %d fee", f.Market, f.Seq),
 			IdemKey:    prefix + ":fee", RefID: orderID,
-		}); err != nil && !errors.Is(err, ErrAlreadyApplied) {
+		}})
+	}
+	return out
+}
+
+// applyFillSequential is the original settlement: Post each entry in
+// order (a replayed entry is a no-op), settling each side's hold right
+// after its hold entry posts.
+func applyFillSequential(ctx context.Context, tx pgx.Tx, fes []fillEntry) error {
+	for _, fe := range fes {
+		if err := Post(ctx, tx, fe.entry); err != nil && !errors.Is(err, ErrAlreadyApplied) {
 			return err
+		}
+		if fe.holdOrder != "" {
+			if err := settleHold(ctx, tx, fe.holdOrder, fe.consumed); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// applyFillBatched settles a Fill whose entries are all new (the caller
+// pre-checked) in a constant number of statements: the Journal appends
+// as one multi-row insert, the accounts open at zero in one insert, the
+// balance moves as one UPDATE with per-(Member, Coin) deltas aggregated
+// in Go, and the two holds settle last — the same order of effects as
+// the sequential path, with Post's CHECK-violation classification kept
+// via classifyPost.
+func applyFillBatched(ctx context.Context, tx pgx.Tx, fes []fillEntry) error {
+	// Journal append.
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO journal (id, member_id, coin, kind, avail_delta, frozen_delta,
+	                     amount, reason, idem_key, ref_id, actor) VALUES `)
+	args := make([]any, 0, len(fes)*11)
+	for i, fe := range fes {
+		e := fe.entry
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		n := len(args)
+		fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,NULLIF($%d,''),NULLIF($%d,''))",
+			n+1, n+2, n+3, n+4, n+5, n+6, n+7, n+8, n+9, n+10, n+11)
+		args = append(args, uuid.NewString(), e.Member, e.Coin, e.Kind,
+			e.AvailDelta.String(), e.FrozenDelta.String(), postAmount(e).String(),
+			e.Reason, e.IdemKey, e.RefID, e.Actor)
+	}
+	if _, err := tx.Exec(ctx, sb.String(), args...); err != nil {
+		return classifyPost(err)
+	}
+
+	// Open every touched account at zero (one insert), then move the
+	// balances with a plain UPDATE — the open-at-zero discipline Post
+	// documents: an upsert would evaluate the CHECK constraints against
+	// the proposed (negative-delta) row before conflict resolution.
+	type acctKey struct{ member, coin string }
+	seen := map[acctKey]bool{}
+	var accts []acctKey
+	deltas := map[acctKey]*[2]decimal.Decimal{}
+	for _, fe := range fes {
+		k := acctKey{fe.entry.Member, fe.entry.Coin}
+		if !seen[k] {
+			seen[k] = true
+			accts = append(accts, k)
+		}
+		d := deltas[k]
+		if d == nil {
+			d = &[2]decimal.Decimal{}
+			deltas[k] = d
+		}
+		d[0] = d[0].Add(fe.entry.AvailDelta)
+		d[1] = d[1].Add(fe.entry.FrozenDelta)
+	}
+	var ob strings.Builder
+	ob.WriteString(`INSERT INTO ledger_accounts (member_id, coin) VALUES `)
+	oargs := make([]any, 0, len(accts)*2)
+	for i, k := range accts {
+		if i > 0 {
+			ob.WriteByte(',')
+		}
+		n := len(oargs)
+		fmt.Fprintf(&ob, "($%d,$%d)", n+1, n+2)
+		oargs = append(oargs, k.member, k.coin)
+	}
+	ob.WriteString(` ON CONFLICT (member_id, coin) DO NOTHING`)
+	if _, err := tx.Exec(ctx, ob.String(), oargs...); err != nil {
+		return classifyPost(err)
+	}
+
+	var ub strings.Builder
+	ub.WriteString(`UPDATE ledger_accounts a
+		SET available = a.available + d.avail, frozen = a.frozen + d.frozen, updated_at = now()
+		FROM (VALUES `)
+	uargs := make([]any, 0, len(accts)*4)
+	for i, k := range accts {
+		if i > 0 {
+			ub.WriteByte(',')
+		}
+		n := len(uargs)
+		fmt.Fprintf(&ub, "($%d,$%d,$%d::numeric,$%d::numeric)", n+1, n+2, n+3, n+4)
+		d := deltas[k]
+		uargs = append(uargs, k.member, k.coin, d[0].String(), d[1].String())
+	}
+	ub.WriteString(`) AS d(member_id, coin, avail, frozen)
+		WHERE a.member_id = d.member_id AND a.coin = d.coin`)
+	if _, err := tx.Exec(ctx, ub.String(), uargs...); err != nil {
+		return classifyPost(err)
+	}
+
+	// Holds settle after the balances move, as in the sequential path.
+	for _, fe := range fes {
+		if fe.holdOrder != "" {
+			if err := settleHold(ctx, tx, fe.holdOrder, fe.consumed); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

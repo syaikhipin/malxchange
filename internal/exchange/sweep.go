@@ -152,6 +152,14 @@ func (e *Engine) applyConfig(ctx context.Context, cfgs map[string]MarketCfg) err
 			e.books[market] = engine.NewBook(cfg.Spec())
 			e.cfgs[market] = cfg
 			e.ready[market] = true
+			// A Market the engine never recovered starts with no open
+			// orders (placements only ever flow through this engine).
+			if e.openCounts == nil {
+				e.openCounts = map[string]map[string]int{}
+			}
+			if e.openCounts[market] == nil {
+				e.openCounts[market] = map[string]int{}
+			}
 			e.Log.Info("market loaded", "market", market, "enabled", cfg.Enabled)
 			continue
 		}

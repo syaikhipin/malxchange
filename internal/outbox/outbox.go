@@ -57,6 +57,41 @@ func (o *Outbox) Enqueue(ctx context.Context, tx pgx.Tx, topic, key string, payl
 	return err
 }
 
+// Message is one pending outbox row for EnqueueBatch.
+type Message struct {
+	Topic   string
+	Key     string
+	Payload []byte // marshaled events.Envelope, as for Enqueue
+}
+
+// EnqueueBatch writes many event rows in ONE multi-row insert, with the
+// same per-payload envelope validation as Enqueue (issue #77: a busy
+// engine batch emits one event per fill/completion, and one insert per
+// event cost a round-trip each).
+func (o *Outbox) EnqueueBatch(ctx context.Context, tx pgx.Tx, msgs []Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	ids := make([]string, len(msgs))
+	topics := make([]string, len(msgs))
+	keys := make([]string, len(msgs))
+	payloads := make([][]byte, len(msgs))
+	for i, m := range msgs {
+		e, err := events.Decode(m.Payload)
+		if err != nil {
+			return err
+		}
+		ids[i], topics[i], keys[i], payloads[i] = e.ID, m.Topic, m.Key, m.Payload
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO outbox (id, topic, key, payload)
+		SELECT id, topic, key, payload
+		FROM unnest($1::text[], $2::text[], $3::text[], $4::bytea[])
+			AS t(id, topic, key, payload)`,
+		ids, topics, keys, payloads)
+	return err
+}
+
 // Relay is the publish side. Run it once per process, next to the pool.
 type Relay struct {
 	DB             *pgxpool.Pool

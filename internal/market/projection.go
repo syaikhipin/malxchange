@@ -204,7 +204,9 @@ func applyFill(ctx context.Context, tx pgx.Tx, env events.Envelope, f events.Tra
 // applyPlate merges a side-wise partial Depth publish into the Market's
 // last-known full Depth: a side present in the publish replaces that side's
 // levels; an absent side keeps its last-known levels, so a one-side publish
-// never wipes the other side.
+// never wipes the other side. Each present side costs exactly two
+// statements — the DELETE plus one INSERT ... SELECT FROM unnest over
+// the level arrays (issue #100; was one INSERT per level).
 func applyPlate(ctx context.Context, tx pgx.Tx, env events.Envelope, p events.Plate) error {
 	for _, side := range []struct {
 		name   string
@@ -219,12 +221,20 @@ func applyPlate(ctx context.Context, tx pgx.Tx, env events.Envelope, p events.Pl
 			`DELETE FROM depth_levels WHERE market = $1 AND side = $2`, p.Market, side.name); err != nil {
 			return fmt.Errorf("clear depth %s %s: %w", p.Market, side.name, err)
 		}
-		for _, lv := range side.levels {
-			if _, err := tx.Exec(ctx,
-				`INSERT INTO depth_levels (market, side, price, amount) VALUES ($1, $2, $3, $4)`,
-				p.Market, side.name, lv.Price, lv.Amount); err != nil {
-				return fmt.Errorf("insert depth %s %s@%s: %w", p.Market, side.name, lv.Price, err)
-			}
+		if len(side.levels) == 0 {
+			continue // an explicitly empty side clears, nothing to insert
+		}
+		prices := make([]string, len(side.levels))
+		amounts := make([]string, len(side.levels))
+		for i, lv := range side.levels {
+			prices[i], amounts[i] = lv.Price, lv.Amount
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO depth_levels (market, side, price, amount)
+			SELECT $1, $2, price::numeric, amount::numeric
+			FROM unnest($3::text[], $4::text[]) AS t(price, amount)`,
+			p.Market, side.name, prices, amounts); err != nil {
+			return fmt.Errorf("insert depth %s %s: %w", p.Market, side.name, err)
 		}
 	}
 	return nil

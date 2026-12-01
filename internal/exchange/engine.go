@@ -29,12 +29,18 @@ type Engine struct {
 	cfgs  map[string]MarketCfg
 	books map[string]*engine.Book
 	ready map[string]bool
+	// openCounts is the per-Market, per-Member open-order count the
+	// MaxOpen cap reads (issue #78): seeded by a recount at Recover,
+	// maintained from the fold's events in applyBatchTx. Guarded by mu,
+	// like the books it mirrors.
+	openCounts map[string]map[string]int
 }
 
 func NewEngine(pool *pgxpool.Pool, log *slog.Logger, ob *outbox.Outbox) *Engine {
 	return &Engine{
 		Pool: pool, Log: log, OB: ob,
 		cfgs: map[string]MarketCfg{}, books: map[string]*engine.Book{}, ready: map[string]bool{},
+		openCounts: map[string]map[string]int{},
 	}
 }
 
@@ -104,6 +110,10 @@ func (e *Engine) applyBatchTx(ctx context.Context, tx pgx.Tx, orderedMarkets []s
 				})
 			}
 			placedHere := map[string]bool{}
+			// pending counts this bucket's already-validated placements
+			// per Member, so the MaxOpen cap sees the batch's own places
+			// before any of them reach the book (issue #78).
+			pending := map[string]int{}
 			for _, pc := range bucket {
 				if pc.reject != "" {
 					reject(pc, pc.reject)
@@ -114,12 +124,13 @@ func (e *Engine) applyBatchTx(ctx context.Context, tx pgx.Tx, orderedMarkets []s
 						reject(pc, "duplicate order id — an order with this id already exists")
 						continue
 					}
-					if reason := e.validatePlace(ctx, tx, cfg, *pc.cmd.Place); reason != "" {
+					if reason := e.validatePlace(cfg, *pc.cmd.Place, pending); reason != "" {
 						reject(pc, reason)
 						continue
 					}
 					existing[pc.cmd.Place.ID] = true // a twin later in this batch is a duplicate too
 					placedHere[pc.cmd.Place.ID] = true
+					pending[pc.cmd.Place.Member]++
 				}
 				if pc.cmd.CancelID != "" && !book.Has(pc.cmd.CancelID) && !placedHere[pc.cmd.CancelID] {
 					// unknown order → explicit cancel.rejected so api can
@@ -136,6 +147,7 @@ func (e *Engine) applyBatchTx(ctx context.Context, tx pgx.Tx, orderedMarkets []s
 			if err := applyEvents(ctx, tx, cfg, evs, e.OB); err != nil {
 				return fmt.Errorf("market %s: %w", market, err)
 			}
+			e.trackOpenLocked(market, evs)
 			for _, r := range rejections {
 				if err := enqueueRejected(ctx, tx, e.OB, r); err != nil {
 					return err
@@ -190,7 +202,12 @@ func takeCommands(cmds []pollCommand, market string) []pollCommand {
 // turnover is known at submission (limit at limit price, market-buy on
 // budget), the market-order toggle, and the per-Member open-order cap.
 // Engine quantization rules (tick/lot/scale) are enforced inside the book.
-func (e *Engine) validatePlace(ctx context.Context, tx pgx.Tx, cfg MarketCfg, in engine.PlaceIn) string {
+//
+// The cap reads the in-memory count (openCounts plus this batch's pending
+// placements) — never SQL (issue #78): a count query per placement inside
+// the engine lock cost a round-trip per order, and its error path used to
+// skip the cap silently.
+func (e *Engine) validatePlace(cfg MarketCfg, in engine.PlaceIn, pending map[string]int) string {
 	// place info rides on the wire command; rebuild the wire view from
 	// the engine input for the rule checks.
 	c := placeToWire(cfg, in)
@@ -218,14 +235,41 @@ func (e *Engine) validatePlace(ctx context.Context, tx pgx.Tx, cfg MarketCfg, in
 		return fmt.Sprintf("budget %s is below the minimum turnover %s", c.Amount, cfg.MinTurnover)
 	}
 	if cfg.MaxOpen != nil {
-		var open int
-		if err := tx.QueryRow(ctx,
-			`SELECT count(*) FROM orders WHERE market=$1 AND member_id=$2 AND status='open'`,
-			cfg.Market, c.Member).Scan(&open); err == nil && open >= int(*cfg.MaxOpen) {
+		if open := e.openCounts[cfg.Market][c.Member] + pending[c.Member]; open >= int(*cfg.MaxOpen) {
 			return fmt.Sprintf("open order cap (%d) reached on %s", *cfg.MaxOpen, cfg.Market)
 		}
 	}
 	return ""
+}
+
+// trackOpenLocked folds one market's persisted events into the open-order
+// counts: a placement opens one, a cancel or a completion closes one.
+// Callers hold mu and call only after applyEvents succeeded — on any
+// error the process restarts and Recover recounts from Postgres, so the
+// counts can never drift from the fold across a crash.
+func (e *Engine) trackOpenLocked(market string, evs []engine.Event) {
+	if len(evs) == 0 {
+		return
+	}
+	if e.openCounts == nil {
+		e.openCounts = map[string]map[string]int{}
+	}
+	counts := e.openCounts[market]
+	if counts == nil {
+		counts = map[string]int{}
+		e.openCounts[market] = counts
+	}
+	for _, ev := range evs {
+		if ev.Placed != nil {
+			counts[ev.Placed.MemberID]++
+		}
+		if ev.Canceled != nil {
+			counts[ev.Canceled.MemberID]--
+		}
+		for _, done := range ev.Completed {
+			counts[done.MemberID]--
+		}
+	}
 }
 
 // placeToWire reconstructs the wire command from engine input for the
@@ -259,15 +303,19 @@ type decoded struct {
 
 // recordDeduped writes the inbox rows for every command in the batch (the
 // caller commits them together with the domain writes) and returns only
-// the fresh ones.
+// the fresh ones. One multi-row insert for the whole batch (issue #77).
 func recordDeduped(ctx context.Context, tx pgx.Tx, batch []decoded) ([]decoded, error) {
+	pairs := make([]inbox.Pair, len(batch))
+	for i, d := range batch {
+		pairs[i] = inbox.Pair{Key: "cmd:" + d.cmd.Market, ID: d.envID}
+	}
+	freshFlags, err := inbox.EnsureBatch(ctx, tx, pairs)
+	if err != nil {
+		return nil, err
+	}
 	var fresh []decoded
-	for _, d := range batch {
-		ok, err := inbox.Ensure(ctx, tx, "cmd:"+d.cmd.Market, d.envID)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
+	for i, d := range batch {
+		if freshFlags[i] {
 			fresh = append(fresh, d)
 		}
 	}

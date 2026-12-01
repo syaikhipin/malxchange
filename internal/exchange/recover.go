@@ -27,6 +27,17 @@ func (e *Engine) Recover(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("recover %s: %w", market, err)
 		}
+		// Seed the MaxOpen counts with a recount (issue #78): a failed
+		// recount fails Recover loudly — starting with a wrong count
+		// would silently mis-enforce the cap until the next restart.
+		counts, err := countOpenOrders(ctx, e.Pool, market)
+		if err != nil {
+			return fmt.Errorf("recover %s: recount open orders: %w", market, err)
+		}
+		if e.openCounts == nil {
+			e.openCounts = map[string]map[string]int{}
+		}
+		e.openCounts[market] = counts
 		book := engine.NewBook(cfg.Spec())
 		if err := book.Restore(restored, lastSeq); err != nil {
 			return fmt.Errorf("recover %s: %w", market, err)
@@ -125,4 +136,27 @@ func loadOpenOrders(ctx context.Context, pool *pgxpool.Pool, cfg MarketCfg) ([]e
 		last = lastFillSeq
 	}
 	return out, uint64(last), nil
+}
+
+// countOpenOrders recounts one Market's open orders per Member — the
+// seed for the in-memory MaxOpen counts (issue #78). The caller treats
+// any error as fatal to Recover.
+func countOpenOrders(ctx context.Context, pool *pgxpool.Pool, market string) (map[string]int, error) {
+	rows, err := pool.Query(ctx, `
+		SELECT member_id, count(*) FROM orders
+		WHERE market = $1 AND status = 'open' GROUP BY member_id`, market)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var member string
+		var n int
+		if err := rows.Scan(&member, &n); err != nil {
+			return nil, err
+		}
+		out[member] = n
+	}
+	return out, rows.Err()
 }

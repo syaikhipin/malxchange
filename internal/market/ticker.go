@@ -76,35 +76,6 @@ func FoldTicker(market string, now time.Time, fills []WindowFill) events.Ticker 
 	}
 }
 
-// knownMarkets lists every Market the projection knows: any Market with
-// config (the market.updated copy from #33), trade history, or a
-// last-known Depth publish (the derived state this service owns). The
-// Ticker enumerates from here so a zero-Fill Market publishes its empty
-// summary too — the front never waits for a first tick. Sorted by Market
-// so callers never depend on query order.
-func knownMarkets(ctx context.Context, db DB) ([]string, error) {
-	rows, err := db.Query(ctx, `
-		SELECT market FROM markets
-		UNION
-		SELECT market FROM trades
-		UNION
-		SELECT market FROM depth_levels
-		ORDER BY market`)
-	if err != nil {
-		return nil, fmt.Errorf("known markets: %w", err)
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var m string
-		if err := rows.Scan(&m); err != nil {
-			return nil, fmt.Errorf("known markets: %w", err)
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
 // windowFills reads one Market's in-window trade history oldest first —
 // the same [now-24h, now] boundary FoldTicker applies, so the query and
 // the fold can never disagree about what is inside. Money values come
@@ -146,6 +117,82 @@ func ComputeTicker(ctx context.Context, db DB, market string, now time.Time) (ev
 		return events.Ticker{}, err
 	}
 	return FoldTicker(market, now, fills), nil
+}
+
+// ComputeTickers answers every known Market's Ticker in ONE query
+// (issue #101): the known-Markets set — any Market with config (the
+// market.updated copy from #33), trade history, or a last-known Depth
+// publish, so a zero-Fill Market publishes its empty summary too —
+// LEFT JOINed to a per-Market aggregate over the 24h window. The pre-fix
+// pass ran the enumeration plus one window read per Market per second,
+// and the /tickers handler repeated the N+1 per request.
+//
+// The aggregate mirrors FoldTicker exactly: high/low are the window's
+// price extremes, Turnover the exact sum, and Last the price of the
+// newest Fill with newest decided by (traded_at, fill ID) — the ID
+// compared under COLLATE "C" so the ordering is bytewise, matching the
+// Go fold's string comparison. Values cross as NUMERIC text and render
+// through money.Parse, so the strings are byte-identical to the fold's.
+// A known Market with no in-window Fills gets the empty Ticker.
+func ComputeTickers(ctx context.Context, db DB, now time.Time) (map[string]events.Ticker, error) {
+	rows, err := db.Query(ctx, `
+		WITH known AS (
+			SELECT market FROM markets
+			UNION
+			SELECT market FROM trades
+			UNION
+			SELECT market FROM depth_levels
+		), agg AS (
+			SELECT market,
+			       max(price)::text AS high,
+			       min(price)::text AS low,
+			       sum(turnover)::text AS turnover,
+			       (array_agg(price ORDER BY traded_at DESC, fill_id COLLATE "C" DESC))[1]::text AS last
+			FROM trades
+			WHERE traded_at >= $1
+			GROUP BY market
+		)
+		SELECT k.market, a.high, a.low, a.turnover, a.last
+		FROM known k
+		LEFT JOIN agg a ON a.market = k.market
+		ORDER BY k.market`, now.Add(-TickerWindow))
+	if err != nil {
+		return nil, fmt.Errorf("compute tickers: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]events.Ticker{}
+	for rows.Next() {
+		var market string
+		var high, low, turnover, last *string
+		if err := rows.Scan(&market, &high, &low, &turnover, &last); err != nil {
+			return nil, fmt.Errorf("compute tickers: %w", err)
+		}
+		t := events.Ticker{Market: market, Turnover: decimal.Zero.String()}
+		if last != nil {
+			render := func(name, raw string) (string, error) {
+				d, err := money.Parse(raw)
+				if err != nil {
+					return "", fmt.Errorf("compute tickers %s: %s %q: %w", market, name, raw, err)
+				}
+				return d.String(), nil
+			}
+			var err error
+			if t.Last, err = render("last", *last); err != nil {
+				return nil, err
+			}
+			if t.High, err = render("high", *high); err != nil {
+				return nil, err
+			}
+			if t.Low, err = render("low", *low); err != nil {
+				return nil, err
+			}
+			if t.Turnover, err = render("turnover", *turnover); err != nil {
+				return nil, err
+			}
+		}
+		out[market] = t
+	}
+	return out, rows.Err()
 }
 
 // tickerEmit is one decided publish: the envelope, its full wire form,
@@ -228,17 +275,9 @@ func PublishTickers(ctx context.Context, db Pool, log *slog.Logger, cl *kgo.Clie
 // failed produce is retried wholesale on the next pass.
 func publishPass(ctx context.Context, db Pool, log *slog.Logger, cl *kgo.Client, published map[string]string) error {
 	now := time.Now().UTC()
-	markets, err := knownMarkets(ctx, db)
+	tickers, err := ComputeTickers(ctx, db, now)
 	if err != nil {
 		return err
-	}
-	tickers := make(map[string]events.Ticker, len(markets))
-	for _, m := range markets {
-		t, err := ComputeTicker(ctx, db, m, now)
-		if err != nil {
-			return err
-		}
-		tickers[m] = t
 	}
 	// ProduceSync's promise wait does not unblock on a canceled context,
 	// so each produce carries its own deadline: a wedged broker fails
