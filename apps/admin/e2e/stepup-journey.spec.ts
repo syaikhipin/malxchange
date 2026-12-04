@@ -20,6 +20,7 @@ import {
   readAdminState,
   registerMember,
   totpCode,
+  totpCodeFresh,
   type EmployeeAccount,
   seatPage,
 } from './helpers'
@@ -61,6 +62,11 @@ test('every Step-up action demands and enforces a fresh code server-side', async
 }) => {
   const root = readAdminState()
   test.skip(!root?.totpSecret, 'needs the provisioned super-admin from the first journey')
+  // Strict TOTP consumption (#103): eleven actions x (login + Step-up)
+  // spend 22 steps of the shared callers, and totpCodeFresh can only
+  // hand out steps as the clock reaches them — this journey now
+  // legitimately spans minutes of wall clock.
+  test.setTimeout(15 * 60 * 1000)
   await seatPage(page)
 
   // The balance adjust needs a real member row in the wallet ledger.
@@ -169,7 +175,7 @@ test('every Step-up action demands and enforces a fresh code server-side', async
   for (const action of actions) {
     await test.step(`${action.name} (${action.as})`, async () => {
       const caller = actors[action.as]
-      const signedIn = await loginHttp(page, caller.email, caller.password, await totpCode(caller.totpSecret))
+      const signedIn = await loginHttp(page, caller.email, caller.password, await totpCodeFresh(caller.totpSecret))
       expect(signedIn.status, `${action.name}: sign in as ${action.as}`).toBe(200)
 
       // Missing code: refused before anything else happens.
@@ -190,7 +196,7 @@ test('every Step-up action demands and enforces a fresh code server-side', async
       const other = action.as === 'finance' ? compliance : finance
       const borrowed = await pageApi(page, action.path, 'POST', {
         ...action.body,
-        code: await totpCode(other.totpSecret),
+        code: await totpCodeFresh(other.totpSecret),
       })
       expect(borrowed.status, `${action.name}: borrowed code status`).toBe(401)
       expect(borrowed.body, `${action.name}: borrowed code sentence`).toEqual({ message: stepUpInvalid })
@@ -199,7 +205,7 @@ test('every Step-up action demands and enforces a fresh code server-side', async
       // answers its own validation, never the Step-up refusal.
       const fresh = await pageApi(page, action.path, 'POST', {
         ...action.body,
-        code: await totpCode(caller.totpSecret),
+        code: await totpCodeFresh(caller.totpSecret),
       })
       if (action.pastGate.message !== undefined) {
         expect(fresh.body, `${action.name}: past the gate`).toEqual({

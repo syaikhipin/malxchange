@@ -186,10 +186,7 @@ func TestChannelActivateForwardsCredentialsAndAudits(t *testing.T) {
 	root := s.fullyProvisioned(t, "channels-activate@it.test")
 	cookie := root.freshCookie(t, s)
 
-	code, err := totpNow(root.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	code := s.freshCode(t, root)
 	body := fmt.Sprintf(`{"credentials":{"endpoint":"http://sms.local/send","apiKey":"k1"},"code":%q}`, code)
 	status, _, raw := s.post(t, "/api/channels/sms/activate", body, cookie)
 	if status != http.StatusNoContent {
@@ -230,10 +227,7 @@ func TestChannelActivateSurfacesAPIRefusal(t *testing.T) {
 	s, stub := newChannelsStack(t)
 	root := s.fullyProvisioned(t, "channels-refusal@it.test")
 	cookie := root.freshCookie(t, s)
-	code, err := totpNow(root.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	code := s.freshCode(t, root)
 
 	// api's per-driver refusal passes through: status and sentence.
 	stub.activateStatus["sms"] = http.StatusBadRequest
@@ -294,10 +288,7 @@ func TestChannelSurfaceAnswers503WhenAPIDown(t *testing.T) {
 	if status != http.StatusServiceUnavailable {
 		t.Fatalf("list with api down: %d %s", status, raw)
 	}
-	code, err := totpNow(root.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	code := s.freshCode(t, root)
 	status, _, raw = s.post(t, "/api/channels/sms/activate",
 		fmt.Sprintf(`{"credentials":{"endpoint":"http://sms.local/send","apiKey":"k1"},"code":%q}`, code), cookie)
 	if status != http.StatusServiceUnavailable {

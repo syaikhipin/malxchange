@@ -17,7 +17,7 @@
 import { expect, test } from '@playwright/test'
 import type { Page } from '@playwright/test'
 
-import { bootstrapPassword, pageApi, readAdminState, totpCode, writeAdminState } from './helpers'
+import { bootstrapPassword, pageApi, readAdminState, totpCode, totpCodeFresh, writeAdminState } from './helpers'
 
 function suffix(): string {
   return Math.random().toString(16).slice(2, 10)
@@ -93,7 +93,7 @@ test('super-admin: forced first-login rotation yields the permission-derived she
     // Later runs: the rotated credentials from the first run.
     email = state.email
     password = state.password
-    await loginThroughUi(page, email, password, await totpCode(state.totpSecret))
+    await loginThroughUi(page, email, password, await totpCodeFresh(state.totpSecret))
   } else {
     if (state) {
       // A earlier run rotated but did not finish enrollment — resume.
@@ -143,7 +143,7 @@ test('grants-free Employee: sidebar hides ungranted routes and the server refuse
   const login = await pageApi(page, '/api/login', 'POST', {
     email: root!.email,
     password: root!.password,
-    code: await totpCode(root!.totpSecret),
+    code: await totpCodeFresh(root!.totpSecret),
   })
   expect(login.status).toBe(200)
   expect(permissionsOf(login.body)).toContain('view:employee')
@@ -171,7 +171,7 @@ test('grants-free Employee: sidebar hides ungranted routes and the server refuse
     email: employeeEmail,
     password: oneTime,
     role_id: support!.id,
-    code: await totpCode(root!.totpSecret),
+    code: await totpCodeFresh(root!.totpSecret),
   })
   expect(created.status, JSON.stringify(created.body)).toBe(200)
 
@@ -201,7 +201,7 @@ test('grants-free Employee: sidebar hides ungranted routes and the server refuse
 test('unknown routes answer the 404 page', async ({ page }) => {
   const root = readAdminState()
   test.skip(!root?.totpSecret, 'needs the provisioned super-admin from the first journey')
-  await loginThroughUi(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginThroughUi(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   const response = await page.goto('/no-such-page')
   expect(response?.status()).toBe(404)
   await expect(page.getByText('The page you are looking for does not exist.')).toBeVisible()
@@ -226,7 +226,10 @@ async function superAdminColumnIndex(page: Page): Promise<number> {
 test('employee management from the UI: create with Step-up, reset password, disable', async ({ page }) => {
   const root = readAdminState()
   test.skip(!root?.totpSecret, 'needs the provisioned super-admin from the first journey')
-  await loginThroughUi(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  // Strict TOTP consumption (#103): login + two UI Step-up dialogs
+  // spend three of the super-admin's steps back to back.
+  test.setTimeout(5 * 60 * 1000)
+  await loginThroughUi(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   await expect(page).toHaveURL(/\/$/)
   await page.goto('/system/employees')
   await expect(page.locator('h1')).toHaveText('Employees')
@@ -251,14 +254,14 @@ test('employee management from the UI: create with Step-up, reset password, disa
   await expect(page.locator('.dialog-create .dialog-error')).toContainText(
     'Enter a fresh authenticator code.',
   )
-  await page.fill('.dialog-create input[name="code"]', await totpCode(root!.totpSecret))
+  await page.fill('.dialog-create input[name="code"]', await totpCodeFresh(root!.totpSecret))
   await page.click('.dialog-create button:has-text("Create")')
   const row = page.locator('.employees-table tbody tr', { hasText: email })
   await expect(row).toBeVisible()
 
   // Reset password (Step-up): the generated one-time credential shows once.
   await row.locator('button:has-text("Reset password")').click()
-  await page.fill('.dialog-reset-password input[name="code"]', await totpCode(root!.totpSecret))
+  await page.fill('.dialog-reset-password input[name="code"]', await totpCodeFresh(root!.totpSecret))
   await page.click('.dialog-reset-password button:has-text("Reset")')
   await expect(page.locator('.dialog-reset-password .one-time-result')).toBeVisible()
   await page.click('.dialog-reset-password button:has-text("Close")')
@@ -295,7 +298,7 @@ test('employee management from the UI: create with Step-up, reset password, disa
 test('grant editor: a revoked grant bites the live session on its next request', async ({ page }) => {
   const root = readAdminState()
   test.skip(!root?.totpSecret, 'needs the provisioned super-admin from the first journey')
-  await loginThroughUi(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginThroughUi(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   await expect(page).toHaveURL(/\/$/)
   await page.goto('/system/employees')
   await expect(page.locator('.employees-table')).toBeVisible()

@@ -359,10 +359,7 @@ func TestMemberTOTPResetStepUpAuditPassthrough(t *testing.T) {
 	}
 
 	// The good code: upstream call with attribution + audit row.
-	code, err := totpNow(compliance.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	code := s.freshCode(t, compliance)
 	status, _, raw = s.post(t, "/api/members/m-9/totp/reset", fmt.Sprintf(`{"code":%q}`, code), complianceCookie)
 	if status != http.StatusOK || !strings.Contains(raw, `"totpBound":false`) {
 		t.Fatalf("reset: %d %s", status, raw)
@@ -379,10 +376,7 @@ func TestMemberTOTPResetStepUpAuditPassthrough(t *testing.T) {
 	// api's KYC gate passes through and is not audited (the reset
 	// never happened).
 	stub.notKYCVerified["m-10"] = "authenticator reset requires a KYC-verified member"
-	code, err = totpNow(compliance.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	code = s.freshCode(t, compliance)
 	status, _, raw = s.post(t, "/api/members/m-10/totp/reset", fmt.Sprintf(`{"code":%q}`, code), complianceCookie)
 	if status != http.StatusConflict || !strings.Contains(raw, "KYC-verified member") {
 		t.Fatalf("unverified reset: %d %s", status, raw)
@@ -391,11 +385,9 @@ func TestMemberTOTPResetStepUpAuditPassthrough(t *testing.T) {
 		t.Fatalf("refused reset was audited: %+v", rows)
 	}
 
-	// Support holds no reset grant.
-	code, err = totpNow(support.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Support holds no reset grant (the permission middleware refuses
+	// before the Step-up gate, so this code is never verified).
+	code = mustTOTP(t, support.TOTPSecr)
 	if status, _, _ := s.post(t, "/api/members/m-9/totp/reset", fmt.Sprintf(`{"code":%q}`, code), supportCookie); status != http.StatusForbidden {
 		t.Fatalf("support reset: %d", status)
 	}

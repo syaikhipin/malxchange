@@ -128,6 +128,31 @@ export async function totpCode(secret: string, at = Date.now()): Promise<string>
   return String(value % 1000000).padStart(6, '0')
 }
 
+const handedOutSteps = new Map<string, number>()
+
+/** A code for the first step not yet handed out for this secret in
+ * this run. Since #103 the server consumes TOTP steps strictly — a
+ * login or Step-up spends its step and the same code never verifies
+ * twice — so a journey that signs in and then performs a Step-up (or
+ * signs in again) cannot reuse totpCode's current-step code. The
+ * verify window reaches one step either side, so the next step's
+ * code is accepted immediately; only when the hand-out cursor would
+ * run more than one step ahead of the clock does this wait for the
+ * step boundary, keeping every code inside the window. */
+export async function totpCodeFresh(secret: string): Promise<string> {
+  for (;;) {
+    const now = Date.now()
+    const step = Math.floor(now / 30000)
+    const handed = handedOutSteps.get(secret)
+    const target = handed === undefined ? step : Math.max(step, handed + 1)
+    if (target <= step + 1) {
+      handedOutSteps.set(secret, target)
+      return totpCode(secret, target * 30000)
+    }
+    await new Promise((resolve) => setTimeout(resolve, (target - 1) * 30000 - now + 100))
+  }
+}
+
 // ---- issue #64: the full-stack black-box proof helpers ----
 
 
@@ -315,7 +340,7 @@ export async function provisionEmployee(
   root: { email: string; password: string; totpSecret: string },
   role: string,
 ): Promise<EmployeeAccount> {
-  const login = await loginHttp(page, root.email, root.password, await totpCode(root.totpSecret))
+  const login = await loginHttp(page, root.email, root.password, await totpCodeFresh(root.totpSecret))
   if (login.status !== 200) {
     throw new Error(`root login ${login.status}: ${JSON.stringify(login.body)}`)
   }
@@ -326,7 +351,9 @@ export async function provisionEmployee(
     email,
     password: oneTime,
     role_id: roleID,
-    code: await totpCode(root.totpSecret),
+    // The login above consumed the current step; the Step-up create
+    // presents the next step's code (strict consumption, #103).
+    code: await totpCodeFresh(root.totpSecret),
   })
   if (created.status !== 200) {
     throw new Error(`employee create ${created.status}: ${JSON.stringify(created.body)}`)

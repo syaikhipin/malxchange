@@ -10,7 +10,7 @@
 // the served HTTP surface only.
 import { expect, test } from '@playwright/test'
 
-import { loginHttp, pageApi, readAdminState, roleIdOf, seatPage, totpCode } from './helpers'
+import { loginHttp, pageApi, readAdminState, roleIdOf, seatPage, totpCode, totpCodeFresh } from './helpers'
 
 /** The 59 permission strings internal/admin/registry.go checks — the
  * endpoint list itself, sorted as the catalog serves it. */
@@ -89,7 +89,7 @@ test('the seeded catalog equals the endpoint list and gates the grant editor', a
   const root = readAdminState()
   test.skip(!root?.totpSecret, 'needs the provisioned super-admin from the first journey')
   await seatPage(page)
-  const signedIn = await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  const signedIn = await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   expect(signedIn.status, JSON.stringify(signedIn.body)).toBe(200)
 
   // The catalog read answers exactly the endpoint list's strings —

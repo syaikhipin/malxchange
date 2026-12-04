@@ -193,6 +193,34 @@ func totpNow(secret string) (string, error) {
 	return auth.TOTPCode(secret, time.Now())
 }
 
+// freshCode returns a code for the first step this Employee has not
+// yet consumed. Since #103, consumption is strict — a consumed step
+// rejects reuse — so a test that needs a second TOTP-gated action (a
+// re-login, a Step-up after the login) cannot present totpNow again
+// when the current step was already spent. The verify window reaches
+// one step either side, so the next step's code verifies immediately
+// and consumes that step instead: no sleeps, the same determinism the
+// replay tests get from bumping last_used_step. The marker read is a
+// direct table read because no served surface exposes it — the same
+// exception shiftSessions and the replay tests already rely on.
+func (s *itStack) freshCode(t *testing.T, p provisioned) string {
+	t.Helper()
+	var stored int64
+	if err := s.pool.QueryRow(context.Background(),
+		`SELECT last_used_step FROM employees WHERE id = $1`, p.EmpID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	step := time.Now().Unix() / 30 // the RFC 6238 step is 30s
+	if stored >= step {
+		step = stored + 1
+	}
+	code, err := auth.TOTPCode(p.TOTPSecr, time.Unix(step*30, 0).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code
+}
+
 // bootstrap creates the first Employee through the internal RPC the
 // installer drives.
 func (s *itStack) bootstrap(t *testing.T, email, password string) (int, string) {
@@ -594,11 +622,10 @@ func TestLoginRequiresTOTPAndLocksAfterFiveFailures(t *testing.T) {
 	}
 
 	// The lock lifts when the window slides out (test window 1.5s).
+	// The first login consumed the current step, so the re-login
+	// presents the next step's code (strict consumption, #103).
 	time.Sleep(s.env.LockoutWindow + 300*time.Millisecond)
-	good, err = totpNow(p.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	good = s.freshCode(t, p)
 	status, resp, raw = p.login(t, s, good)
 	if status != http.StatusOK {
 		t.Fatalf("login after lock window: %d %s", status, raw)
@@ -669,11 +696,9 @@ func TestSessionExpiresIdleAndAbsolute(t *testing.T) {
 	}
 
 	// A fresh login still works (the shift expired the session, not the
-	// surface).
-	good, err = totpNow(p.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// surface). The first login consumed the current step, so this one
+	// presents the next step's code (strict consumption, #103).
+	good = s.freshCode(t, p)
 	if status, _, _ := p.login(t, s, good); status != http.StatusOK {
 		t.Fatalf("login after expiry test: %d", status)
 	}

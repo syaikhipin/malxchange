@@ -23,6 +23,7 @@ import {
   roleIdOf,
   submitMemberKyc,
   totpCode,
+  totpCodeFresh,
   seatPage,
 } from './helpers'
 
@@ -31,6 +32,10 @@ const noPermission = 'You do not have permission to do that.'
 test('the four Roles act inside their matrices and are refused outside', async ({ page, request }) => {
   const root = readAdminState()
   test.skip(!root?.totpSecret, 'needs the provisioned super-admin from the first journey')
+  // Strict TOTP consumption (#103): four callers chain logins and
+  // Step-ups, and totpCodeFresh hands out steps only as the clock
+  // reaches them — the matrix now spans minutes of wall clock.
+  test.setTimeout(10 * 60 * 1000)
   await seatPage(page)
 
   // One member walks the real path: register → KYC submit → TOTP bind.
@@ -66,7 +71,7 @@ test('the four Roles act inside their matrices and are refused outside', async (
   await test.step('finance: funds yes, identity no', async () => {
     // provisionEmployee leaves the LAST provisioned session in the
     // cookie jar (compliance here) — finance signs in explicitly.
-    await loginHttp(page, finance.email, finance.password, await totpCode(finance.totpSecret))
+    await loginHttp(page, finance.email, finance.password, await totpCodeFresh(finance.totpSecret))
     const queue = await pageApi(page, '/api/withdrawals')
     expect(queue.status).toBe(200)
 
@@ -79,7 +84,7 @@ test('the four Roles act inside their matrices and are refused outside', async (
       amount: '25',
       reason: 'e2e matrix journey',
       key: adjustKey,
-      code: await totpCode(finance.totpSecret),
+      code: await totpCodeFresh(finance.totpSecret),
     })
     expect(adjusted.status, JSON.stringify(adjusted.body)).toBe(200)
     expect(adjusted.body).toEqual({ ok: true, applied: true })
@@ -91,7 +96,7 @@ test('the four Roles act inside their matrices and are refused outside', async (
       amount: '25',
       reason: 'e2e matrix journey',
       key: adjustKey,
-      code: await totpCode(finance.totpSecret),
+      code: await totpCodeFresh(finance.totpSecret),
     })
     expect(replayed.body).toEqual({ ok: true, applied: false })
 
@@ -103,7 +108,7 @@ test('the four Roles act inside their matrices and are refused outside', async (
     })
     expect(review.status).toBe(403)
     const totpReset = await pageApi(page, `/api/members/${ticket.member.id}/totp/reset`, 'POST', {
-      code: await totpCode(finance.totpSecret),
+      code: await totpCodeFresh(finance.totpSecret),
     })
     expect(totpReset.status).toBe(403)
     const employees = await pageApi(page, '/api/employees')
@@ -114,7 +119,7 @@ test('the four Roles act inside their matrices and are refused outside', async (
     await pageApi(page, '/api/logout', 'POST')
     // Finance cannot search the audit log — re-authenticate as the
     // super-admin for the audit assertion.
-    await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+    await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
     const audit = await auditRows(page, { actor: finance.email, action: 'adjust:balance' })
     expect(audit).toHaveLength(2) // the adjustment and its idempotent replay
     expect(audit.every((row) => row.target === ticket.member.id)).toBe(true)
@@ -124,7 +129,7 @@ test('the four Roles act inside their matrices and are refused outside', async (
   // ---- compliance: identity yes, funds and management no ----
   await test.step('compliance: identity yes, funds no', async () => {
     // The finance step's cleanup logged the page out.
-    await loginHttp(page, compliance.email, compliance.password, await totpCode(compliance.totpSecret))
+    await loginHttp(page, compliance.email, compliance.password, await totpCodeFresh(compliance.totpSecret))
     const queue = await pageApi(page, '/api/kyc/applications')
     expect(queue.status).toBe(200)
     const applications =
@@ -144,14 +149,14 @@ test('the four Roles act inside their matrices and are refused outside', async (
     // Member TOTP reset honors the KYC-verified gate: this member is
     // verified now, so the reset revokes the binding (Step-up fresh).
     const reset = await pageApi(page, `/api/members/${ticket.member.id}/totp/reset`, 'POST', {
-      code: await totpCode(compliance.totpSecret),
+      code: await totpCodeFresh(compliance.totpSecret),
     })
     expect(reset.status, JSON.stringify(reset.body)).toBe(200)
     expect(reset.body).toEqual({ memberId: ticket.member.id, totpBound: false })
 
     // An unverified member's reset is refused by the gate.
     const refused = await pageApi(page, `/api/members/${stranger.member.id}/totp/reset`, 'POST', {
-      code: await totpCode(compliance.totpSecret),
+      code: await totpCodeFresh(compliance.totpSecret),
     })
     expect(refused.status).toBe(409)
     expect(refused.body).toEqual({
@@ -164,18 +169,18 @@ test('the four Roles act inside their matrices and are refused outside', async (
       amount: '1',
       reason: 'e2e must refuse',
       key: `e2e-compliance-${Date.now()}`,
-      code: await totpCode(compliance.totpSecret),
+      code: await totpCodeFresh(compliance.totpSecret),
     })
     expect(adjust.status).toBe(403)
     const approve = await pageApi(page, '/api/withdrawals/00000000-0000-0000-0000-000000000000/approve', 'POST', {
-      code: await totpCode(compliance.totpSecret),
+      code: await totpCodeFresh(compliance.totpSecret),
     })
     expect(approve.status).toBe(403)
     const ops = await pageApi(page, '/api/ops')
     expect(ops.status).toBe(403)
 
     await pageApi(page, '/api/logout', 'POST')
-    await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+    await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
     const reviewAudit = await auditRows(page, { actor: compliance.email, action: 'review:kyc' })
     expect(reviewAudit).toHaveLength(1)
     expect(reviewAudit[0]!.target).toBe(ticket.member.id)
@@ -190,13 +195,13 @@ test('the four Roles act inside their matrices and are refused outside', async (
     const support = await provisionEmployee(page, root!, 'support')
     // admin-journey's grants-free test strips support to zero grants on
     // this shared stack — restore the member strings this step proves.
-    await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+    await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
     const supportRole = await roleIdOf(page, 'support')
     for (const permission of ['search:member', 'view:member', 'lock:member', 'unlock:member']) {
       const granted = await pageApi(page, `/api/roles/${supportRole}/grants`, 'POST', { permission, granted: true })
       expect(granted.status, permission).toBe(200)
     }
-    await loginHttp(page, support.email, support.password, await totpCode(support.totpSecret))
+    await loginHttp(page, support.email, support.password, await totpCodeFresh(support.totpSecret))
 
     const viewed = await pageApi(page, `/api/members/${ticket.member.id}`)
     expect(viewed.status).toBe(200)
@@ -213,7 +218,7 @@ test('the four Roles act inside their matrices and are refused outside', async (
       amount: '1',
       reason: 'e2e must refuse',
       key: `e2e-support-${Date.now()}`,
-      code: await totpCode(support.totpSecret),
+      code: await totpCodeFresh(support.totpSecret),
     })
     expect(adjust.status).toBe(403)
     const queue = await pageApi(page, '/api/kyc/applications')
@@ -226,7 +231,7 @@ test('the four Roles act inside their matrices and are refused outside', async (
     expect(channels.status).toBe(403)
 
     await pageApi(page, '/api/logout', 'POST')
-    await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+    await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
     const lockAudit = await auditRows(page, { actor: support.email, action: 'lock:member' })
     expect(lockAudit).toHaveLength(1)
     expect(lockAudit[0]!.target).toBe(ticket.member.id)
@@ -238,7 +243,7 @@ test('the four Roles act inside their matrices and are refused outside', async (
   // ---- super-admin: management yes, but the single-Role endpoints
   // refuse even the highest Role ----
   await test.step('super-admin: management yes, single-Role endpoints no', async () => {
-    await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+    await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
 
     const employees = await pageApi(page, '/api/employees')
     expect(employees.status).toBe(200)
@@ -259,7 +264,7 @@ test('the four Roles act inside their matrices and are refused outside', async (
     expect(review.body).toEqual({ message: noPermission })
 
     const approve = await pageApi(page, '/api/withdrawals/00000000-0000-0000-0000-000000000000/approve', 'POST', {
-      code: await totpCode(root!.totpSecret),
+      code: await totpCodeFresh(root!.totpSecret),
     })
     expect(approve.status).toBe(403)
     const adjust = await pageApi(page, '/api/adjustments', 'POST', {
@@ -268,7 +273,7 @@ test('the four Roles act inside their matrices and are refused outside', async (
       amount: '1',
       reason: 'e2e must refuse',
       key: `e2e-root-${Date.now()}`,
-      code: await totpCode(root!.totpSecret),
+      code: await totpCodeFresh(root!.totpSecret),
     })
     expect(adjust.status).toBe(403)
     const announcement = await pageApi(page, '/api/announcements', 'POST', {

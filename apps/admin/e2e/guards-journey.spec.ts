@@ -17,15 +17,19 @@ import {
   readAdminState,
   roleIdOf,
   totpCode,
+  totpCodeFresh,
   seatPage,
 } from './helpers'
 
 test('employee-management guards refuse the lockout shapes server-side', async ({ page }) => {
   const root = readAdminState()
   test.skip(!root?.totpSecret, 'needs the provisioned super-admin from the first journey')
+  // Strict TOTP consumption (#103): the super-admin signs in five
+  // times in this journey, one step per sign-in.
+  test.setTimeout(5 * 60 * 1000)
   await seatPage(page)
 
-  await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   const rootID = await employeeIdOf(page, root!.email)
   const financeRoleID = await roleIdOf(page, 'finance')
 
@@ -49,7 +53,7 @@ test('employee-management guards refuse the lockout shapes server-side', async (
   // A disable/enable round-trip on a fresh Employee works and audits;
   // provisioning ends as the Employee session, so root signs back in.
   const employee = await provisionEmployee(page, root!, 'support')
-  await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   const employeeID = await employeeIdOf(page, employee.email)
   const disabled = await pageApi(page, `/api/employees/${employeeID}/disable`, 'POST')
   expect(disabled.status).toBe(200)
@@ -65,7 +69,7 @@ test('employee-management guards refuse the lockout shapes server-side', async (
   // let the live finance session exercise the guards, then restore.
   // This is also the grant editor biting on the very next request.
   await test.step('the last enabled super-admin is untouchable', async () => {
-    await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+    await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
     for (const permission of ['disable:employee', 'assign:employee-role']) {
       const granted = await pageApi(page, `/api/roles/${financeRoleID}/grants`, 'POST', {
         permission,
@@ -88,7 +92,7 @@ test('employee-management guards refuse the lockout shapes server-side', async (
     await pageApi(page, '/api/logout', 'POST')
 
     // Restore the seeded matrix: revoke the widened grants.
-    await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+    await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
     for (const permission of ['disable:employee', 'assign:employee-role']) {
       const revoked = await pageApi(page, `/api/roles/${financeRoleID}/grants`, 'POST', {
         permission,
@@ -100,14 +104,14 @@ test('employee-management guards refuse the lockout shapes server-side', async (
     // The revocation bites the finance session's next request — a
     // re-login keeps the cookie fresh while the grant stays gone.
     await pageApi(page, '/api/logout', 'POST')
-    await loginHttp(page, finance.email, finance.password, await totpCode(finance.totpSecret))
+    await loginHttp(page, finance.email, finance.password, await totpCodeFresh(finance.totpSecret))
     const refused = await pageApi(page, `/api/employees/${rootID}/disable`, 'POST')
     expect(refused.status).toBe(403)
 
     // The finance session cannot search the audit log — the
     // super-admin re-authenticates for the audit assertions.
     await pageApi(page, '/api/logout', 'POST')
-    await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+    await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
     // The audit log is append-only across reruns, so assert this
     // run's rows by target + permission, not a global count.
     const grantAudit = await auditRows(page, { actor: root!.email, action: 'grant:role' })
@@ -134,7 +138,7 @@ test('employee-management guards refuse the lockout shapes server-side', async (
   // The sole super-admin is still intact and signing in — the guards
   // protected the back office from locking itself out — and finance's
   // grants read back exactly as seeded (the widened grants restored).
-  const stillRoot = await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  const stillRoot = await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   expect(stillRoot.status).toBe(200)
   const roles = await pageApi(page, '/api/roles')
   expect(roles.status).toBe(200)

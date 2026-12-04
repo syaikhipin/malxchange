@@ -18,6 +18,7 @@ import {
   readAdminState,
   seatPage,
   totpCode,
+  totpCodeFresh,
 } from './helpers'
 
 test('login demands the mandatory TOTP and refuses wrong factors identically', async ({ page }) => {
@@ -42,7 +43,7 @@ test('login demands the mandatory TOTP and refuses wrong factors identically', a
     // Ten windows old: a well-formed code no server clock accepts.
     await totpCode(employee.totpSecret, Date.now() - 10 * 60_000),
   )
-  const wrongPassword = await loginHttp(page, employee.email, 'not-the-password', await totpCode(employee.totpSecret))
+  const wrongPassword = await loginHttp(page, employee.email, 'not-the-password', await totpCodeFresh(employee.totpSecret))
   const refused = { message: 'Email, password, or authenticator code is incorrect.' }
   expect(wrongCode.status).toBe(401)
   expect(wrongCode.body).toEqual(refused)
@@ -53,7 +54,7 @@ test('login demands the mandatory TOTP and refuses wrong factors identically', a
   // Employee's live permission set. The wrong-factor attempts above
   // ran under the provisioned (support) session, which cannot search
   // the audit log — the Employee session owns the assertions below.
-  const signedIn = await loginHttp(page, employee.email, employee.password, await totpCode(employee.totpSecret))
+  const signedIn = await loginHttp(page, employee.email, employee.password, await totpCodeFresh(employee.totpSecret))
   expect(signedIn.status).toBe(200)
   const me = await pageApi(page, '/api/me')
   expect(me.status).toBe(200)
@@ -74,7 +75,7 @@ test('login demands the mandatory TOTP and refuses wrong factors identically', a
   // is the login email. The logout revoked the Employee session and
   // the Employee cannot search the log anyway: the super-admin
   // re-authenticates for the searches.
-  await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   const failed = await auditRows(page, { actor: employee.email, action: 'login:failed' })
   expect(failed).toHaveLength(3)
   // This Employee is the only actor with this email... except
@@ -107,16 +108,16 @@ test('five failed sign-ins lock the account and the lockout is audited', async (
 
   // The lock bites the NEXT attempt — even with fully correct
   // credentials, so a stolen secret cannot brute-force the lock away.
-  const locked = await loginHttp(page, employee.email, employee.password, await totpCode(employee.totpSecret))
+  const locked = await loginHttp(page, employee.email, employee.password, await totpCodeFresh(employee.totpSecret))
   expect(locked.status).toBe(429)
   expect(locked.body).toEqual({ message: 'Too many failed sign-in attempts. Try again in a few minutes.' })
-  const stillLocked = await loginHttp(page, employee.email, employee.password, await totpCode(employee.totpSecret))
+  const stillLocked = await loginHttp(page, employee.email, employee.password, await totpCodeFresh(employee.totpSecret))
   expect(stillLocked.status).toBe(429)
 
   // The audit log carries every refused attempt AND the lockouts —
   // refusals are the events the log must never drop. The lockout
   // revoked this session, so re-authenticate for the searches.
-  const rootCode = await totpCode(root!.totpSecret)
+  const rootCode = await totpCodeFresh(root!.totpSecret)
   await loginHttp(page, root!.email, root!.password, rootCode)
   const failed = await auditRows(page, { actor: employee.email, action: 'login:failed' })
   expect(failed).toHaveLength(5)
@@ -130,6 +131,10 @@ test('five failed sign-ins lock the account and the lockout is audited', async (
 test('forced-setup events and the disable guard leave their audit rows', async ({ page }) => {
   const root = readAdminState()
   test.skip(!root?.totpSecret, 'needs the provisioned super-admin from the first journey')
+  // Strict TOTP consumption (#103): the super-admin signs in three
+  // times around provisionEmployee's two gated calls, and
+  // totpCodeFresh hands out steps only as the clock reaches them.
+  test.setTimeout(5 * 60 * 1000)
   await seatPage(page)
 
   // provisionEmployee walked the whole forced first-login setup:
@@ -138,7 +143,7 @@ test('forced-setup events and the disable guard leave their audit rows', async (
   // naming the super-admin as actor and the new Employee as target.
   const employee = await provisionEmployee(page, root!, 'finance')
 
-  await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   const create = await auditRows(page, { actor: root!.email, action: 'create:employee' })
   const createdRow = create.find((row) => JSON.stringify(row.after).includes(employee.email))
   expect(createdRow, 'the create audit row names the new Employee').toBeTruthy()
@@ -158,19 +163,19 @@ test('forced-setup events and the disable guard leave their audit rows', async (
 
   // A disabled account cannot sign in, and both the disable and the
   // refused sign-in leave their rows.
-  await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   const id = await employeeIdOf(page, employee.email)
   const disabled = await pageApi(page, `/api/employees/${id}/disable`, 'POST')
   expect(disabled.status).toBe(200)
   await pageApi(page, '/api/logout', 'POST')
 
-  const refused = await loginHttp(page, employee.email, employee.password, await totpCode(employee.totpSecret))
+  const refused = await loginHttp(page, employee.email, employee.password, await totpCodeFresh(employee.totpSecret))
   expect(refused.status).toBe(403)
   expect(refused.body).toEqual({ message: 'This account is disabled.' })
 
   // The disabled Employee's session never existed — re-authenticate
   // as the super-admin for the audit searches.
-  await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   const disableRows = await auditRows(page, { actor: root!.email, action: 'disable:employee' })
   const disableRow = disableRows.find((row) => row.target === id)
   expect(disableRow, 'the disable audit row names the target Employee').toBeTruthy()

@@ -20,6 +20,7 @@ import {
   registerMember,
   startSmsSink,
   totpCode,
+  totpCodeFresh,
   seatPage,
 } from './helpers'
 
@@ -50,13 +51,16 @@ test('a newly activated channel delivers a member Verification code end to end',
 }) => {
   const root = readAdminState()
   test.skip(!root?.totpSecret, 'needs the provisioned super-admin from the first journey')
+  // Strict TOTP consumption (#103): sign-in, the activation Step-up,
+  // and the re-sign-in each spend one of the super-admin's steps.
+  test.setTimeout(5 * 60 * 1000)
   await seatPage(page)
 
   const sink = await startSmsSink()
   const apiKey = `e2e-key-${Date.now()}`
   const credentials = { endpoint: `http://host.docker.internal:${sink.port}/sms`, apiKey }
 
-  await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
 
   // A previous run may have left sms active; deactivate first so the
   // journey starts from the dormant state.
@@ -78,7 +82,7 @@ test('a newly activated channel delivers a member Verification code end to end',
 
   const activated = await pageApi(page, '/api/channels/sms/activate', 'POST', {
     credentials,
-    code: await totpCode(root!.totpSecret),
+    code: await totpCodeFresh(root!.totpSecret),
   })
   expect(activated.status, JSON.stringify(activated.body)).toBe(204)
   expect(await smsIsActive(page)).toBe(true)
@@ -128,7 +132,7 @@ test('a newly activated channel delivers a member Verification code end to end',
 
   // Deactivation flips the channel off (audited, no Step-up — no
   // credential moves) and closes the journey's footprint.
-  await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   const deactivated = await pageApi(page, '/api/channels/sms/deactivate', 'POST')
   expect(deactivated.status).toBe(204)
   expect(await smsIsActive(page)).toBe(false)

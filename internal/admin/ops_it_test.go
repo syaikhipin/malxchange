@@ -292,11 +292,7 @@ func TestOpsTransfersWithStepUp(t *testing.T) {
 
 	fresh := func() string {
 		t.Helper()
-		code, err := totpNow(p.TOTPSecr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return code
+		return o.st.freshCode(t, p)
 	}
 
 	// Hot→cold creation demands Step-up: no code, the password in the

@@ -365,11 +365,10 @@ func TestWithdrawalApproveDemandsStepUpAndProceeds(t *testing.T) {
 		t.Fatalf("support approve = %d %s, want 403", status, raw)
 	}
 
-	// Fresh code → the withdrawal proceeds to the signer.
-	fresh, err := totpNow(fin.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Fresh code → the withdrawal proceeds to the signer. fin's login
+	// consumed the current step, so the Step-up presents the next
+	// step's code (strict consumption, #103).
+	fresh := auth.freshCode(t, fin)
 	status, _, raw = auth.post(t, "/api/withdrawals/"+w.ID+"/approve",
 		fmt.Sprintf(`{"code":%q}`, fresh), finCookie)
 	if status != http.StatusOK {
@@ -420,10 +419,7 @@ func TestWithdrawalRejectRetryRefund(t *testing.T) {
 		fmt.Sprintf(`{"code":%q}`, code), finCookie); status != http.StatusUnauthorized {
 		t.Fatalf("retry wrong code = %d %s, want 401", status, raw)
 	}
-	fresh, err := totpNow(fin.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fresh := auth.freshCode(t, fin)
 	if status, _, raw = auth.post(t, "/api/withdrawals/"+wRetry.ID+"/retry",
 		fmt.Sprintf(`{"code":%q}`, fresh), finCookie); status != http.StatusOK {
 		t.Fatalf("retry = %d %s, want 200", status, raw)
@@ -461,7 +457,7 @@ func TestManualAdjustmentJourney(t *testing.T) {
 		status, _, raw := auth.post(t, "/api/adjustments", body, finCookie)
 		return status, raw
 	}
-	body := fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"90","reason":"support case #4182","key":"case-4182","code":%q}`, mustCode(t, fin))
+	body := fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"90","reason":"support case #4182","key":"case-4182","code":%q}`, mustCode(t, auth, fin))
 
 	// Step-up first: without the code the adjustment is refused.
 	if status, _, raw := auth.post(t, "/api/adjustments",
@@ -535,13 +531,13 @@ func TestManualAdjustmentJourney(t *testing.T) {
 	if status, _ = call(`{"member":"petra","coin":"USDT","amount":"1","reason":"r","code":"000000"}`); status != http.StatusBadRequest {
 		t.Fatalf("missing key = %d, want 400", status)
 	}
-	if status, _ = call(fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"0","reason":"r","key":"k2","code":%q}`, mustCode(t, fin))); status != http.StatusBadRequest {
+	if status, _ = call(fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"0","reason":"r","key":"k2","code":%q}`, mustCode(t, auth, fin))); status != http.StatusBadRequest {
 		t.Fatalf("zero amount = %d, want 400", status)
 	}
 
 	// A negative adjustment moves the balance down — support cases
 	// debit as well as credit.
-	neg := fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"-7","reason":"fee correction","key":"case-4183","code":%q}`, mustCode(t, fin))
+	neg := fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"-7","reason":"fee correction","key":"case-4183","code":%q}`, mustCode(t, auth, fin))
 	if status, raw = call(neg); status != http.StatusOK {
 		t.Fatalf("negative adjust = %d %s, want 200", status, raw)
 	}
@@ -557,13 +553,12 @@ func TestManualAdjustmentJourney(t *testing.T) {
 	}
 }
 
-func mustCode(t *testing.T, p provisioned) string {
+// mustCode returns a code for the first step p has not yet consumed
+// (strict consumption, #103): repeated Step-up actions in one test
+// each need a step of their own.
+func mustCode(t *testing.T, s *itStack, p provisioned) string {
 	t.Helper()
-	code, err := totpNow(p.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return code
+	return s.freshCode(t, p)
 }
 
 // TestAdjustmentAuditSurvivesSnapshotFailure is the audit issue #105
@@ -591,7 +586,7 @@ func TestAdjustmentAuditSurvivesSnapshotFailure(t *testing.T) {
 	auth := s.authStack()
 
 	s.faucet(t, "petra", "USDT", "10")
-	body := fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"90","reason":"support case #4183","key":"case-4183","code":%q}`, mustCode(t, fin))
+	body := fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"90","reason":"support case #4183","key":"case-4183","code":%q}`, mustCode(t, auth, fin))
 	status, _, raw := auth.post(t, "/api/adjustments", body, finCookie)
 	if status < 500 {
 		t.Fatalf("adjust with failing after-snapshot = %d %s, want 5xx", status, raw)

@@ -26,10 +26,7 @@ import (
 // live session cookie.
 func (p provisioned) freshCookie(t *testing.T, s *itStack) *http.Cookie {
 	t.Helper()
-	code, err := totpNow(p.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	code := s.freshCode(t, p)
 	status, resp, raw := p.login(t, s, code)
 	if status != http.StatusOK {
 		t.Fatalf("login %s: %d %s", p.Email, status, raw)
@@ -87,10 +84,9 @@ func (s *itStack) setGrant(t *testing.T, cookie *http.Cookie, roleID, perm strin
 func (s *itStack) employee(t *testing.T, root provisioned, rootCookie *http.Cookie, email, roleName string) provisioned {
 	t.Helper()
 	roleID := s.roleIDOf(t, rootCookie, roleName)
-	code, err := totpNow(root.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The login that produced rootCookie consumed the current step;
+	// the Step-up create presents the next step's code (#103).
+	code := s.freshCode(t, root)
 	body := fmt.Sprintf(`{"email":%q,"password":"employee-one-time-1","role_id":%q,"code":%q}`, email, roleID, code)
 	status, _, raw := s.post(t, "/api/employees", body, rootCookie)
 	if status != http.StatusOK {
@@ -361,10 +357,7 @@ func TestEmployeeLifecycleWithStepUp(t *testing.T) {
 	}
 
 	// Fresh code: created as an unprovisioned Employee.
-	code, err := totpNow(root.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	code := s.freshCode(t, root)
 	status, _, raw := s.post(t, "/api/employees", createBody(code), cookie)
 	if status != http.StatusOK {
 		t.Fatalf("create with fresh code: %d %s", status, raw)
@@ -379,10 +372,7 @@ func TestEmployeeLifecycleWithStepUp(t *testing.T) {
 	}
 
 	// Duplicate email is a conflict.
-	code, err = totpNow(root.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	code = s.freshCode(t, root)
 	if status, _, raw := s.post(t, "/api/employees", createBody(code), cookie); status != http.StatusConflict {
 		t.Fatalf("duplicate email: %d %s", status, raw)
 	}
@@ -411,10 +401,7 @@ func TestEmployeeLifecycleWithStepUp(t *testing.T) {
 		fmt.Sprintf(`{"code":%q}`, wrongCodeOf(t, root.TOTPSecr)), cookie); status != http.StatusUnauthorized {
 		t.Fatalf("reset-password with wrong code: %d %s", status, raw)
 	}
-	code, err = totpNow(root.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	code = s.freshCode(t, root)
 	status, _, raw = s.post(t, "/api/employees/"+employee.EmpID+"/reset-password",
 		fmt.Sprintf(`{"code":%q}`, code), cookie)
 	if status != http.StatusOK {
@@ -438,10 +425,7 @@ func TestEmployeeLifecycleWithStepUp(t *testing.T) {
 	}
 
 	// TOTP reset (Step-up): binding gone, list shows it.
-	code, err = totpNow(root.TOTPSecr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	code = s.freshCode(t, root)
 	if status, _, raw := s.post(t, "/api/employees/"+employee.EmpID+"/reset-totp",
 		fmt.Sprintf(`{"code":%q}`, code), cookie); status != http.StatusOK {
 		t.Fatalf("reset-totp: %d %s", status, raw)
